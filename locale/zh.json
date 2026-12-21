@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "DSH 客户端桥接",
+    "description": "为多 Host 场景维护 Client 身份、轮次归属、发现和通知路由。",
+    "detail": "docs/DETAIL.md"
+  }
+}

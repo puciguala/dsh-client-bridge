@@ -1,0 +1,8 @@
+- insert:
+    - id: dsh-client-bridge
+      name: '@local/dsh-client-bridge'
+      config:
+        httpPort: 3081
+        discoveryPort: 3082
+        presenceTtlMs: 15000
+        replayWindowMs: 30000
