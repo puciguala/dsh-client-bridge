@@ -6,6 +6,7 @@ export const DEFAULT_HTTP_PORT = 3081;
 export const DEFAULT_DISCOVERY_PORT = 3082;
 export const DEFAULT_PRESENCE_TTL_MS = 15_000;
 export const DEFAULT_REPLAY_WINDOW_MS = 30_000;
+export const MAPPING_TTL_MS = 24 * 60 * 60 * 1000;
 
 export function newId() { return crypto.randomUUID(); }
 
@@ -28,11 +29,16 @@ export function normalizeState(input) {
   const base = initialState();
   const state = { ...base, ...(input || {}) };
   state.protocolVersion = PROTOCOL_VERSION;
-  state.clients = { ...(input?.clients || {}) };
-  state.rounds = { ...(input?.rounds || {}) };
+  state.clients = Object.assign(Object.create(null), input?.clients);
+  for (const client of Object.values(state.clients)) {
+    if (!client || typeof client !== 'object') continue;
+    delete client.lastSeen;
+    delete client.presence;
+  }
+  state.rounds = Object.assign(Object.create(null), input?.rounds);
   state.settledWaiting = { ...(input?.settledWaiting || {}) };
   state.pendingClaims = { ...(input?.pendingClaims || {}) };
-  state.pendingEvents = { ...(input?.pendingEvents || {}) };
+  state.pendingEvents = Object.assign(Object.create(null), input?.pendingEvents);
   state.interactions = { ...(input?.interactions || {}) };
   state.lastLanAddresses = Array.isArray(input?.lastLanAddresses) ? input.lastLanAddresses : [];
   return state;
@@ -40,21 +46,15 @@ export function normalizeState(input) {
 
 export function ensureClient(state, clientId, patch = {}) {
   if (!clientId) return undefined;
-  const current = state.clients[clientId] || {
+  const current = (Object.hasOwn(state.clients, clientId) && state.clients[clientId]) || {
     clientId,
     clientName: patch.clientName || `设备-${clientId.slice(0, 6)}`,
     platform: patch.platform || 'unknown',
     appVersion: patch.appVersion || 'unknown',
-    lastSeen: null,
     delivery: { mode: 'ws', provider: 'bark', endpoint: '', token: '', chatId: '', headers: {}, bodyTemplate: '' },
-    presence: { foreground: false, visible: false, activeSessionId: null, receivedAt: 0 },
     lastDelivery: null,
   };
-  state.clients[clientId] = { ...current, ...patch, clientId,
-    delivery: { ...current.delivery, ...(patch.delivery || {}) },
-    presence: { ...current.presence, ...(patch.presence || {}) },
-  };
-  return state.clients[clientId];
+  return state.clients[clientId] = Object.assign(current, patch, { clientId });
 }
 
 export function publicDelivery(delivery = {}) {

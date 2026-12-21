@@ -13,7 +13,7 @@ Client 首帧：`hello(protocolVersion, expectedHostId, clientId, clientName, pl
 
 Host 返回：`welcome(...discover, hostTime, clientName)`。
 
-Client 每 5 秒发送 `presence(foreground, visible, activeSessionId?, updatedAt)`；Host 按收到时间使用 15 秒 TTL。
+Client 每 5 秒发送 `presence(foreground, visible, activeSessionId?, updatedAt)`；Host 按收到时间使用 15 秒 TTL。心跳状态和最近活动时间只保存在内存中；重启后等客户端重新上报。浏览器首次登记仍需要保存客户端配置。
 
 远程浏览器没有外壳注入身份时，会从站点存储读取或生成 `browser-` 加 32 位十六进制字符的 Client ID，使用需要 DSH 认证的 HTTP `POST /_dsh-bridge/presence` 登记和续约。浏览器不建立通知 WebSocket；选择外部推送才会发送桥接通知。
 
@@ -24,3 +24,7 @@ Client 每 5 秒发送 `presence(foreground, visible, activeSessionId?, updatedA
 - `host-updated`、`client-updated`、`endpoints-updated`、`delivery-updated`
 
 `aborted` 不生成最终通知。WS 路由短时重放窗口为 30 秒；push 路由不与 WS 双发。
+
+轮次结束后移除其活跃归属；收到 WS 确认或外部推送成功后移除对应的待投递记录。失败的推送不会自动重试，未清理的轮次、交互和待投递记录满 24 小时后由下一次客户端交互清理，不开启定时清理。认领、迟到的认领和 WS 重放仍使用各自原有的较短有效期。
+
+Host 整体状态每 5 秒最多写盘一次。窗口内的更改保留在内存，直到窗口外下一次有持久化需求时一起写入；没有定时补写。如果之后没有新的持久化操作，重启会丢失尚未写入的更改。

@@ -24,20 +24,12 @@ export function saveJsonAtomic(filePath, value) {
   try { fs.chmodSync(filePath, 0o600); } catch {}
 }
 
-export function createPersistentState(filePath, initialState) {
-  let value = loadJson(filePath, initialState);
-  return {
-    get: () => value,
-    update(mutator) {
-      const next = mutator(value);
-      value = next === undefined ? value : next;
-      saveJsonAtomic(filePath, value);
-      return value;
-    },
-    replace(next) {
-      value = next;
-      saveJsonAtomic(filePath, value);
-      return value;
-    },
+export function createStateSaver(filePath, state, now = () => performance.now()) {
+  let lastWrite = -Infinity;
+  return () => {
+    if (now() - lastWrite < 5000) return;
+    // ponytail: no trailing flush; use a scheduled flush if the last mutation must survive an idle shutdown.
+    saveJsonAtomic(filePath, state);
+    lastWrite = now();
   };
 }

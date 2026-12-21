@@ -1,4 +1,4 @@
-import { newId, PROTOCOL_VERSION } from './model.js';
+import { ensureClient, MAPPING_TTL_MS, newId, PROTOCOL_VERSION } from './model.js';
 
 const CLAIM_TTL_MS = 20_000;
 
@@ -20,20 +20,43 @@ function titleOf(session) {
   return session?.header?.title || session?.title || session?.summary?.title || 'DSH 会话';
 }
 
-export function createRoundTracker({ state, save, now = () => Date.now(), getHostName, route, presenceTtlMs, replayWindowMs }) {
+export function createRoundTracker({ state, save, now = () => Date.now(), getHostName, route }) {
   const scheduled = new Map();
-  const scheduledResults = new Map();
+  const seenInteractions = new Map();
+  const isCurrent = (round, at = now()) => Date.parse(round.startedAt) > at - MAPPING_TTL_MS;
 
-  function pruneClaims() {
-    const cutoff = now() - CLAIM_TTL_MS;
-    for (const [requestId, claim] of Object.entries(state.pendingClaims)) {
-      if (claim.createdAt < cutoff) delete state.pendingClaims[requestId];
+  function discardRound(sessionId, round) {
+    clearTimeout(scheduled.get(sessionId)?.timer);
+    scheduled.delete(sessionId);
+    seenInteractions.delete(round.roundId);
+    delete state.rounds[sessionId];
+  }
+
+  function pruneExpired(at = now()) {
+    const cutoff = at - MAPPING_TTL_MS;
+    let changed = false;
+    for (const [sessionId, round] of Object.entries(state.rounds)) {
+      if (isCurrent(round, at)) continue;
+      discardRound(sessionId, round);
+      changed = true;
     }
+    for (const [records, expired] of [
+      [state.pendingClaims, (claim) => claim.createdAt <= at - CLAIM_TTL_MS],
+      [state.settledWaiting, (waiting) => waiting.deadline <= at || !isCurrent(waiting.round, at)],
+      [state.interactions, (interaction) => interaction.createdAt <= cutoff],
+    ]) {
+      for (const [id, record] of Object.entries(records)) {
+        if (!expired(record)) continue;
+        delete records[id];
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   function claim({ sessionId, requestId, clientId }) {
-    pruneClaims();
-    if (!sessionId || !requestId || !clientId) throw new Error('sessionId, requestId and clientId are required');
+    if (![sessionId, requestId, clientId].every((id) => typeof id === 'string' && id.length > 0)) throw new Error('sessionId, requestId and clientId are required');
+    ensureClient(state, clientId);
     const key = claimKey(sessionId, requestId);
     const previous = state.pendingClaims[key];
     if (previous && previous.clientId && previous.clientId !== clientId) {
@@ -41,29 +64,38 @@ export function createRoundTracker({ state, save, now = () => Date.now(), getHos
     } else {
       state.pendingClaims[key] = { sessionId, requestId, clientId, createdAt: previous?.createdAt || now() };
     }
-    const active = state.rounds[sessionId];
-    if (active && !active.ownerClientId && active.ownerPending && active.firstRequestId === requestId && state.pendingClaims[key].clientId) {
-      active.ownerClientId = state.pendingClaims[key].clientId;
+    const claimRecord = state.pendingClaims[key];
+    const active = activeRound(sessionId);
+    if (active && !active.ownerClientId && active.ownerPending && active.firstRequestId === requestId && claimRecord.clientId) {
+      active.ownerClientId = claimRecord.clientId;
       active.ownerPending = false;
+      delete state.pendingClaims[key];
     }
     for (const [roundId, waiting] of Object.entries(state.settledWaiting || {})) {
-      if (waiting.deadline > now() && waiting.round.sessionId === sessionId && waiting.round.firstRequestId === requestId && state.pendingClaims[key].clientId) {
+      if (waiting.deadline > now() && isCurrent(waiting.round) && waiting.round.sessionId === sessionId && waiting.round.firstRequestId === requestId && claimRecord.clientId) {
         const event = buildEvent(waiting.round, 'round-finished', { result: waiting.result });
-        route(state.pendingClaims[key].clientId, event);
         delete state.settledWaiting[roundId];
+        delete state.pendingClaims[key];
+        route(claimRecord.clientId, event);
       } else if (waiting.deadline <= now()) delete state.settledWaiting[roundId];
     }
     save();
-    return state.pendingClaims[key];
+    return claimRecord;
   }
 
-  function activeRound(sessionId) { return state.rounds[sessionId]; }
+  function activeRound(sessionId) {
+    const round = Object.hasOwn(state.rounds, sessionId) && state.rounds[sessionId];
+    if (round && isCurrent(round)) return round;
+  }
 
   function startFromMessage(agent, message) {
     const sessionId = getSessionId(agent, message);
     if (!sessionId || getOrigin(agent) === 'subagent') return undefined;
     const requestId = getSourceRpcId(message);
-    const claimRecord = requestId ? state.pendingClaims[claimKey(sessionId, requestId)] : undefined;
+    const key = requestId && claimKey(sessionId, requestId);
+    const pendingClaim = key && state.pendingClaims[key];
+    const claimRecord = pendingClaim && pendingClaim.createdAt > now() - CLAIM_TTL_MS ? pendingClaim : undefined;
+    if (key) delete state.pendingClaims[key];
     const existing = activeRound(sessionId);
     if (existing) {
       existing.lastInputAt = now();
@@ -71,6 +103,7 @@ export function createRoundTracker({ state, save, now = () => Date.now(), getHos
       save();
       return existing;
     }
+    if (Object.hasOwn(state.rounds, sessionId)) discardRound(sessionId, state.rounds[sessionId]);
     const round = {
       roundId: newId(),
       sessionId,
@@ -85,7 +118,6 @@ export function createRoundTracker({ state, save, now = () => Date.now(), getHos
       ownerPending: !claimRecord && Boolean(requestId),
     };
     state.rounds[sessionId] = round;
-    if (requestId) delete state.pendingClaims[claimKey(sessionId, requestId)];
     save();
     return round;
   }
@@ -100,12 +132,13 @@ function interactionId(request) {
     if (!round || !round.ownerClientId) return;
     const id = interactionId(request);
     if (!id) return;
-    const key = `${interactionType}:${id}`;
-    const known = state.interactions[key];
-    if (known?.answered || known?.notified) return;
-    state.interactions[key] = { sessionId, roundId: round.roundId, interactionType, notified: true, answered: false, createdAt: now() };
-    save();
     const event = buildEvent(round, 'needs-attention', { interactionId: id, interactionType });
+    const legacy = state.interactions[`${interactionType}:${id}`];
+    if (legacy?.roundId === round.roundId || state.pendingEvents[round.ownerClientId]?.[event.eventId]) return;
+    let seen = seenInteractions.get(round.roundId);
+    if (!seen) seenInteractions.set(round.roundId, seen = new Set());
+    if (seen.has(event.eventId)) return;
+    seen.add(event.eventId);
     route(round.ownerClientId, event);
   }
 
@@ -130,46 +163,34 @@ function interactionId(request) {
     if (!round || round.status !== 'running') return;
     round.status = result;
     round.finishedAt = new Date(now()).toISOString();
+    discardRound(sessionId, round);
+    for (const [key, interaction] of Object.entries(state.interactions)) {
+      if (interaction.roundId === round.roundId) delete state.interactions[key];
+    }
     if (round.ownerClientId && result !== 'aborted') route(round.ownerClientId, buildEvent(round, 'round-finished', { result }));
     else if (round.ownerPending && result !== 'aborted') state.settledWaiting[round.roundId] = { round: { ...round }, result, deadline: now() + 5000 };
-    delete state.rounds[sessionId];
     save();
   }
 
   function scheduleFinish(agent, result) {
     const sessionId = getSessionId(agent);
     if (!sessionId) return;
-    const previousResult = scheduledResults.get(sessionId);
-    if (previousResult && previousResult !== 'completed') result = previousResult;
-    scheduledResults.set(sessionId, result);
-    if (scheduled.has(sessionId)) clearTimeout(scheduled.get(sessionId));
+    const previous = scheduled.get(sessionId);
+    if (previous && previous.result !== 'completed') result = previous.result;
+    clearTimeout(previous?.timer);
     const timer = setTimeout(() => {
       scheduled.delete(sessionId);
-      const finalResult = scheduledResults.get(sessionId) || result;
-      scheduledResults.delete(sessionId);
-      const round = activeRound(sessionId);
-      if (!round) return;
       // The DSH driver reports idle only after its current queue is closed. A short
       // debounce coalesces the final status event with a post-commit inbox insert.
-      finish(agent, finalResult);
+      finish(agent, result);
     }, 250);
-    scheduled.set(sessionId, timer);
+    scheduled.set(sessionId, { timer, result });
   }
 
-  function setPresence(clientId, presence) {
-    const client = state.clients[clientId];
-    if (!client) return;
-    client.presence = { ...client.presence, ...presence, receivedAt: now() };
-    save();
+  function dispose() {
+    for (const { timer } of scheduled.values()) clearTimeout(timer);
+    scheduled.clear();
   }
 
-  function shouldSuppress(clientId, sessionId) {
-    const client = state.clients[clientId];
-    if (!client) return false;
-    const presence = client.presence || {};
-    if (now() - (presence.receivedAt || 0) > presenceTtlMs) return false;
-    return Boolean(presence.foreground && presence.visible && presence.activeSessionId === sessionId);
-  }
-
-  return { claim, startFromMessage, attention, scheduleFinish, finish, setPresence, shouldSuppress, replayWindowMs };
+  return { claim, startFromMessage, attention, scheduleFinish, finish, pruneExpired, dispose };
 }

@@ -1,6 +1,6 @@
 import os from 'node:os';
-import { defaultStoragePath, createPersistentState } from './storage.js';
-import { DEFAULT_DISCOVERY_PORT, DEFAULT_HTTP_PORT, DEFAULT_PRESENCE_TTL_MS, DEFAULT_REPLAY_WINDOW_MS, ensureClient, initialState, normalizeState, publicDelivery, publicDiscovery, PROTOCOL_VERSION } from './model.js';
+import { defaultStoragePath, loadJson, createStateSaver } from './storage.js';
+import { DEFAULT_DISCOVERY_PORT, DEFAULT_HTTP_PORT, DEFAULT_PRESENCE_TTL_MS, DEFAULT_REPLAY_WINDOW_MS, MAPPING_TTL_MS, ensureClient, normalizeState, publicDelivery, publicDiscovery, PROTOCOL_VERSION } from './model.js';
 import { getLanAddresses, sameAddresses, startUdpDiscovery } from './network.js';
 import { sendPush } from './push.js';
 import { createRoundTracker } from './rounds.js';
@@ -8,6 +8,7 @@ import { acceptKey, WebSocketPeer } from './websocket.js';
 
 const PREFIX = '/_dsh-bridge';
 const browserClientId = /^browser-[a-f0-9]{32}$/;
+const validClientId = (value) => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 
 async function readBody(request, maxBytes = 256 * 1024) {
   const chunks = [];
@@ -50,23 +51,38 @@ export function apply(ctx, config = {}) {
   const discoveryPort = Number(config.discoveryPort || DEFAULT_DISCOVERY_PORT);
   const presenceTtlMs = Number(config.presenceTtlMs || DEFAULT_PRESENCE_TTL_MS);
   const replayWindowMs = Number(config.replayWindowMs || DEFAULT_REPLAY_WINDOW_MS);
-  const store = createPersistentState(config.storagePath || defaultStoragePath(), normalizeState(initialState()));
-  const state = store.get();
+  const storagePath = config.storagePath || defaultStoragePath();
+  const state = normalizeState(loadJson(storagePath, null));
+  const save = createStateSaver(storagePath, state);
   const peers = new Map();
+  const activity = new Map();
   const disposers = [];
   let lastAddresses = getLanAddresses();
 
-  const save = () => store.update((current) => current);
   const discovery = () => publicDiscovery(state, lastAddresses, httpPort);
 
+  function touchClient(clientId, presence) {
+    const at = Date.now();
+    const active = activity.get(clientId) || {};
+    active.lastSeen = new Date(at).toISOString();
+    if (presence) active.presence = {
+      foreground: presence.foreground === true,
+      visible: presence.visible === true,
+      activeSessionId: typeof presence.activeSessionId === 'string' ? presence.activeSessionId.slice(0, 128) : null,
+      receivedAt: at,
+    };
+    activity.set(clientId, active);
+  }
+
   function publicClient(client) {
+    const active = activity.get(client.clientId);
     return {
       clientId: client.clientId,
       clientName: client.clientName,
       platform: client.platform,
       appVersion: client.appVersion,
-      lastSeen: client.lastSeen,
-      presence: client.presence,
+      lastSeen: active?.lastSeen ?? null,
+      presence: active?.presence && Date.now() - active.presence.receivedAt <= presenceTtlMs ? active.presence : null,
       delivery: publicDelivery(client.delivery),
       lastDelivery: client.lastDelivery,
     };
@@ -76,18 +92,53 @@ export function apply(ctx, config = {}) {
     return {
       protocolVersion: PROTOCOL_VERSION,
       host: discovery(),
-      client: clientId && state.clients[clientId] ? publicClient(state.clients[clientId]) : null,
+      client: clientId && Object.hasOwn(state.clients, clientId) ? publicClient(state.clients[clientId]) : null,
       clients: Object.values(state.clients).map(publicClient),
     };
   }
 
-  function rememberEvent(clientId, event) {
+  function rememberEvent(clientId, event, channel) {
     if (!state.pendingEvents[clientId]) state.pendingEvents[clientId] = {};
-    state.pendingEvents[clientId][event.eventId] = { event, createdAt: Date.now() };
-    for (const [id, pending] of Object.entries(state.pendingEvents[clientId])) {
-      if (Date.now() - pending.createdAt > replayWindowMs) delete state.pendingEvents[clientId][id];
+    state.pendingEvents[clientId][event.eventId] = { event, createdAt: Date.now(), channel };
+  }
+
+  function forgetEvent(clientId, eventId, channel) {
+    const events = state.pendingEvents[clientId];
+    if (!events || !Object.hasOwn(events, eventId) || (events[eventId].channel || 'ws') !== channel) return false;
+    const event = events[eventId].event;
+    if (event.type === 'needs-attention') {
+      const key = `${event.interactionType}:${event.interactionId}`;
+      if (state.interactions[key]?.roundId === event.roundId) delete state.interactions[key];
     }
-    save();
+    delete events[eventId];
+    if (!Object.keys(events).length) delete state.pendingEvents[clientId];
+    return true;
+  }
+
+  function acknowledge(clientId, eventId) {
+    if (validClientId(clientId) && typeof eventId === 'string' && forgetEvent(clientId, eventId, 'ws')) save();
+  }
+
+  function pruneExpired() {
+    const now = Date.now();
+    let changed = tracker.pruneExpired(now);
+    for (const [clientId, events] of Object.entries(state.pendingEvents)) {
+      for (const [id, pending] of Object.entries(events)) {
+        if (pending.createdAt > now - MAPPING_TTL_MS) continue;
+        delete events[id];
+        changed = true;
+      }
+      if (!Object.keys(events).length) {
+        delete state.pendingEvents[clientId];
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  function saveCleanup(changed) {
+    if (!changed) return;
+    try { save(); } catch (error) { console.warn('[dsh-client-bridge] cleanup save failed', safeError(error)); }
   }
 
   function sendToPeer(clientId, event) {
@@ -100,7 +151,7 @@ export function apply(ctx, config = {}) {
   async function route(clientId, event) {
     const client = state.clients[clientId];
     if (!client) return { delivered: false, reason: 'unknown-client' };
-    const presence = client.presence || {};
+    const presence = activity.get(clientId)?.presence || {};
     if (Date.now() - (presence.receivedAt || 0) <= presenceTtlMs && presence.foreground && presence.visible && presence.activeSessionId === event.sessionId) {
       return { delivered: false, reason: 'active-session' };
     }
@@ -108,35 +159,34 @@ export function apply(ctx, config = {}) {
     if (mode === 'ws' && client.platform === 'browser') return { delivered: false, reason: 'browser-push-disabled' };
     const wsOnline = peers.has(clientId);
     if (mode === 'ws' || mode === 'fallback' && wsOnline) {
-      rememberEvent(clientId, event);
+      rememberEvent(clientId, event, 'ws');
+      save();
       if (sendToPeer(clientId, event)) return { delivered: true, channel: 'ws' };
       return { delivered: false, reason: 'ws-disconnected' };
     }
     if (mode === 'push' || mode === 'fallback') {
+      rememberEvent(clientId, event, 'push');
       try {
         const result = await sendPush(client.delivery, event);
+        forgetEvent(clientId, event.eventId, 'push');
         client.lastDelivery = { ok: true, channel: 'push', provider: result.provider, at: new Date().toISOString() };
-        save();
-        return { delivered: true, channel: 'push', provider: result.provider };
       } catch (error) {
         client.lastDelivery = { ok: false, channel: 'push', error: safeError(error), at: new Date().toISOString() };
-        save();
-        return { delivered: false, reason: 'push-failed', error: safeError(error) };
       }
+      save();
+      return { delivered: client.lastDelivery.ok, channel: 'push' };
     }
     return { delivered: false, reason: 'no-delivery-route' };
   }
 
-  const tracker = createRoundTracker({ state, save, getHostName: () => state.hostName, route, presenceTtlMs, replayWindowMs });
+  const tracker = createRoundTracker({ state, save, getHostName: () => state.hostName, route });
 
   function onHello(peer, message) {
-    if (message.protocolVersion !== PROTOCOL_VERSION || !message.clientId) return peer.close();
+    if (message.protocolVersion !== PROTOCOL_VERSION || !validClientId(message.clientId)) return peer.close();
     if (message.expectedHostId && message.expectedHostId !== state.hostId) return peer.close();
     const client = ensureClient(state, message.clientId, {
-      clientName: message.clientName || undefined,
       platform: message.platform || 'unknown',
       appVersion: message.appVersion || 'unknown',
-      lastSeen: new Date().toISOString(),
     });
     // Host-side rename wins over a stale reconnect hello. Client names only sync
     // after the Host UI changes them, so reconnecting does not undo that action.
@@ -144,31 +194,32 @@ export function apply(ctx, config = {}) {
       client.clientName = message.clientName || client.clientName;
     }
     peers.set(client.clientId, peer);
+    touchClient(client.clientId);
     save();
     peer.clientId = client.clientId;
     peer.send({ type: 'welcome', ...discovery(), hostTime: new Date().toISOString(), clientName: client.clientName });
     for (const pending of Object.values(state.pendingEvents[client.clientId] || {})) {
-      if (Date.now() - pending.createdAt <= replayWindowMs) peer.send(pending.event);
+      if ((pending.channel || 'ws') === 'ws' && Date.now() - pending.createdAt <= Math.min(replayWindowMs, MAPPING_TTL_MS)) peer.send(pending.event);
     }
   }
 
   function onPeerMessage(peer, message) {
-    if (message?.type === 'hello') return onHello(peer, message);
-    if (!peer.clientId) return peer.close();
-    const client = ensureClient(state, peer.clientId, { lastSeen: new Date().toISOString() });
-    if (message.type === 'presence') tracker.setPresence(peer.clientId, {
-      foreground: Boolean(message.foreground), visible: Boolean(message.visible), activeSessionId: message.activeSessionId || null,
-    });
-    else if (message.type === 'ack' && message.eventId) {
-      delete state.pendingEvents[peer.clientId]?.[message.eventId];
-      save();
-    } else if (message.type === 'setDelivery' && message.delivery) {
-      updateDelivery(peer.clientId, message.delivery);
-    } else if (message.type === 'claimPrompt') {
-      tracker.claim({ ...message, clientId: peer.clientId });
+    if (!message || typeof message !== 'object') return;
+    const cleaned = pruneExpired();
+    try {
+      if (message.type === 'hello') return onHello(peer, message);
+      if (!peer.clientId) return peer.close();
+      touchClient(peer.clientId, message.type === 'presence' ? message : null);
+      if (message.type === 'ack') {
+        acknowledge(peer.clientId, message.eventId);
+      } else if (message.type === 'setDelivery' && message.delivery) {
+        updateDelivery(peer.clientId, message.delivery);
+      } else if (message.type === 'claimPrompt') {
+        tracker.claim({ ...message, clientId: peer.clientId });
+      }
+    } finally {
+      saveCleanup(cleaned);
     }
-    client.lastSeen = new Date().toISOString();
-    save();
   }
 
   function updateDelivery(clientId, input) {
@@ -193,36 +244,33 @@ export function apply(ctx, config = {}) {
   async function onRequest(request, response, next) {
     const url = parseUrl(request);
     if (!url.pathname.startsWith(PREFIX)) return typeof next === 'function' ? next() : text(response, 404, 'not found');
+    let cleaned;
     try {
       const suffix = url.pathname.slice(PREFIX.length) || '/';
+      cleaned = pruneExpired();
       if (request.method === 'GET' && (suffix === '/discover' || suffix === '/discovery')) return json(response, 200, discovery());
       if (request.method === 'GET' && suffix === '/health') return json(response, 200, { ok: true, ...discovery() });
       if (request.method === 'GET' && suffix === '/state') return json(response, 200, stateView(url.searchParams.get('clientId')));
       const body = await readBody(request);
       if (request.method !== 'POST') return text(response, 405, 'method not allowed');
       if (suffix === '/claim') {
+        if (!validClientId(body.clientId)) throw new Error('invalid clientId');
         const result = tracker.claim(body);
-        ensureClient(state, body.clientId);
         return json(response, 200, { ok: true, claim: result });
       }
       if (suffix === '/presence') {
-        const { clientId, foreground, visible, activeSessionId } = body;
-        if (typeof clientId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(clientId)) throw new Error('invalid clientId');
-        const lastSeen = new Date().toISOString();
-        if (browserClientId.test(clientId)) {
-          const client = ensureClient(state, clientId, { platform: 'browser', lastSeen });
+        const { clientId } = body;
+        if (!validClientId(clientId)) throw new Error('invalid clientId');
+        if (browserClientId.test(clientId) && state.clients[clientId]?.platform !== 'browser') {
+          const client = ensureClient(state, clientId, { platform: 'browser' });
           if (!client.nameRevision && client.clientName === `设备-${clientId.slice(0, 6)}`) client.clientName = `Browser ${clientId.slice(-6)}`;
-        } else if (Object.hasOwn(state.clients, clientId)) {
-          state.clients[clientId].lastSeen = lastSeen;
+          save();
         }
-        tracker.setPresence(clientId, {
-          foreground: foreground === true, visible: visible === true,
-          activeSessionId: typeof activeSessionId === 'string' ? activeSessionId.slice(0, 128) : null,
-        });
+        if (Object.hasOwn(state.clients, clientId)) touchClient(clientId, body);
         return json(response, 200, { ok: true });
       }
       if (suffix === '/delivery') { const client = updateDelivery(body.clientId, body.delivery || body); return json(response, 200, { ok: true, delivery: publicDelivery(client.delivery) }); }
-      if (suffix === '/ack') { delete state.pendingEvents[body.clientId]?.[body.eventId]; save(); return json(response, 200, { ok: true }); }
+      if (suffix === '/ack') { acknowledge(body.clientId, body.eventId); return json(response, 200, { ok: true }); }
       if (suffix === '/host/name') {
         if (typeof body.hostName !== 'string' || !body.hostName.trim()) throw new Error('hostName is required');
         state.hostName = body.hostName.trim().slice(0, 128); save();
@@ -249,6 +297,8 @@ export function apply(ctx, config = {}) {
       return text(response, 404, 'not found');
     } catch (error) {
       return json(response, 400, { ok: false, error: safeError(error) });
+    } finally {
+      saveCleanup(cleaned);
     }
   }
 
@@ -334,6 +384,7 @@ export function apply(ctx, config = {}) {
   }
 
   return () => {
+    tracker.dispose();
     for (const dispose of disposers) { try { dispose?.(); } catch {} }
     clearInterval(addressTimer);
     udpStop();
