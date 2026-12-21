@@ -5,7 +5,7 @@
   "type": "module",
   "description": "Multi-host Client identity, round ownership, discovery and notification routing for DSH.",
   "scripts": {
-    "test": "node test/rounds.test.js"
+    "test": "node test/rounds.test.js && node test/client-lifecycle.test.js"
   },
   "engines": {
     "dsh": ">=0.3.0-rc.4"
@@ -34,8 +34,7 @@
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
       "platform": "web",
-      "immediately": true,
-      "inject": ["@deepseek-ai/dsh-client-ui-conversation"]
+      "immediately": true
     }
   }
 }

@@ -10,7 +10,7 @@
 - 通过 `agent/inbox/inserted` 的 `message.source.rpcId` 精确匹配本地 Client 的 prompt claim。
 - 逻辑 Round 归属、queue/steer 合并、子代理过滤、needs-attention 事件、事件去重和 30 秒短时重放。
 - Bark 与通用 Webhook 外部推送；凭据只保存在 Host 侧并在页面脱敏。
-- DSH 页面中的 Host/Client 面板。Tauri 页面通过 `dshClientId`、`dshClientMode` 查询参数声明 Client 角色。
+- 在 DSH 的「设置 → 桥接管理」中打开 Host/Client 面板。Tauri 页面通过 `dshClientId`、`dshClientMode` 查询参数声明 Client 角色。
 
 ## 限制
 
