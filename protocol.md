@@ -15,6 +15,8 @@ Host 返回：`welcome(...discover, hostTime, clientName)`。
 
 Client 每 5 秒发送 `presence(foreground, visible, activeSessionId?, updatedAt)`；Host 按收到时间使用 15 秒 TTL。
 
+远程浏览器没有外壳注入身份时，会从站点存储读取或生成 `browser-` 加 32 位十六进制字符的 Client ID，使用需要 DSH 认证的 HTTP `POST /_dsh-bridge/presence` 登记和续约。浏览器不建立通知 WebSocket；选择外部推送才会发送桥接通知。
+
 ## Events
 
 - `round-finished`: `eventId = roundId + ":finished"`，`result` 为 `completed | error | max-tokens | blocked | interrupted`

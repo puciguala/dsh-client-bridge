@@ -7,12 +7,30 @@ window.__ModuleLoader__.load({
 
     function params() {
       const query = new URLSearchParams(window.location.search);
+      const mode = query.get('dshClientMode') || window.__DSH_CLIENT_MODE__;
+      const injectedId = query.get('dshClientId') || window.__DSH_CLIENT_ID__ || '';
+      const { hostname, protocol } = window.location;
+      const loopback = /^(?:localhost\.?|127(?:\.\d{1,3}){3}|\[::1\]|::1)$/i.test(hostname);
+      const browser = !injectedId && mode !== 'host' && /^https?:$/.test(protocol) && !loopback;
+      let clientId = injectedId;
+      if (browser) {
+        try {
+          // ponytail: identity is scoped to one origin and browser profile; use explicit pairing if it must follow a device across addresses.
+          const key = 'dsh-client-bridge.browser-id';
+          clientId = window.localStorage.getItem(key) || '';
+          if (!/^browser-[a-f0-9]{32}$/.test(clientId)) {
+            const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+            const id = `browser-${Array.from(bytes, (value) => value.toString(16).padStart(2, '0')).join('')}`;
+            window.localStorage.setItem(key, id);
+            clientId = id;
+          }
+        } catch { clientId = ''; }
+      }
       return {
-        clientId: query.get('dshClientId') || window.__DSH_CLIENT_ID__ || '',
-        clientName: query.get('dshClientName') || window.__DSH_CLIENT_NAME__ || '',
-        mode: query.get('dshClientMode') || window.__DSH_CLIENT_MODE__ || 'host',
-        platform: query.get('dshClientPlatform') || 'web',
-        appVersion: query.get('dshClientVersion') || 'unknown',
+        clientId,
+        mode: browser ? 'client' : mode || (clientId ? 'client' : 'host'),
+        browser,
+        insecure: browser && protocol === 'http:',
       };
     }
 
@@ -22,7 +40,7 @@ window.__ModuleLoader__.load({
       return match?.[0] || null;
     }
 
-    function installPromptClaim(api, config) {
+    function installPromptClaim(config) {
       const original = window.fetch.bind(window);
       const claim = async (payload) => {
         if (!payload?.requestId || !payload?.sessionId || !payload?.mode || !config.clientId) return;
@@ -62,74 +80,179 @@ window.__ModuleLoader__.load({
         const timer = setInterval(load, 5000);
         return () => { cancelled = true; clearInterval(timer); };
       }, [config.clientId]);
-      return { state, error };
+      return { state, error, setState };
     }
 
-    function button(label, onClick) {
-      return h('button', { type: 'button', onClick, style: { border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 6, padding: '4px 8px', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-primary)', cursor: 'pointer' } }, label);
-    }
+    const styles = `
+      .dsh-bridge { display:grid; gap:16px; overflow-wrap:anywhere; color:var(--dsw-alias-label-primary); }
+      .dsh-bridge h2, .dsh-bridge h3, .dsh-bridge p { margin:0; }
+      .dsh-bridge h2 { font-size:22px; font-weight:650; }
+      .dsh-bridge h3 { font-size:14px; font-weight:650; }
+      .dsh-bridge-card { display:grid; gap:12px; min-width:0; padding:16px; border:1px solid var(--dsw-alias-border-l1); border-radius:12px; background:var(--dsw-alias-bg-layer-1); }
+      .dsh-bridge-line { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
+      .dsh-bridge-title { justify-content:space-between; }
+      .dsh-bridge-badge, .dsh-bridge-id { padding:3px 8px; border-radius:7px; background:var(--dsw-alias-bg-layer-2); font-size:12px; }
+      .dsh-bridge-muted { color:var(--dsw-alias-label-secondary); font-size:12px; line-height:1.5; }
+      .dsh-bridge-field { display:grid; flex:1 1 200px; min-width:0; gap:5px; font-size:13px; }
+      .dsh-bridge-field :is(input, select, textarea), .dsh-bridge button { box-sizing:border-box; min-height:34px; padding:6px 10px; border:1px solid var(--dsw-alias-border-l2); border-radius:7px; font:inherit; color:inherit; background:var(--dsw-alias-bg-base); }
+      .dsh-bridge-field :is(input, select, textarea) { width:100%; min-width:0; }
+      .dsh-bridge-field textarea { resize:vertical; }
+      .dsh-bridge button { cursor:pointer; font-size:13px; }
+      .dsh-bridge button:disabled { cursor:default; opacity:.6; }
+      .dsh-bridge button[data-primary] { color:var(--dsw-alias-brand-primary); border-color:var(--dsw-alias-brand-primary); }
+      .dsh-bridge-actions { align-items:end; }
+      .dsh-bridge-status { padding:8px 10px; border-radius:7px; background:var(--dsw-alias-bg-layer-2); }
+      .dsh-bridge-error { color:var(--dsw-alias-state-error-primary); }
+      .dsh-bridge-ok { color:var(--dsw-alias-state-success-primary); }
+      .dsh-bridge-list { display:grid; gap:8px; margin:0; padding:0; list-style:none; }
+      .dsh-bridge-list li { padding-top:8px; border-top:1px solid var(--dsw-alias-border-l1); }
+    `;
+    const line = (children, extra = '') => h('div', { className: `dsh-bridge-line ${extra}` }, ...children);
+    const muted = (message) => h('p', { className: 'dsh-bridge-muted' }, message);
+    const card = (title, ...children) => h('section', { className: 'dsh-bridge-card' }, h('h3', null, title), ...children);
+    const identifier = (id) => h('code', { title: id, className: 'dsh-bridge-id' }, id ? id.slice(-8) : '—');
+    const status = (message, error = false) => h('p', { role: error ? 'alert' : 'status', className: `dsh-bridge-status ${error ? 'dsh-bridge-error' : ''}` }, message);
+    const field = (label, control) => h('label', { className: 'dsh-bridge-field' }, label, control);
+    const button = (label, onClick, disabled, primary) => h('button', { type: 'button', onClick, disabled, 'data-primary': primary || undefined }, label);
+    const input = (value, onChange, props = {}) => h('input', { value, onChange: (event) => onChange(event.target.value), ...props });
+    const select = (value, onChange, options) => h('select', { value, onChange: (event) => onChange(event.target.value) }, options.map(([key, label]) => h('option', { key, value: key }, label)));
 
-    function BridgePanel({ config }) {
-      const { state, error } = useBridgeState(config);
-      const [hostName, setHostName] = React.useState('');
-      const [clientName, setClientName] = React.useState(config.clientName || '');
-      const [delivery, setDelivery] = React.useState({ mode: 'ws', provider: 'bark', endpoint: '', token: '', bodyTemplate: '' });
+    function BridgePanel({ config, t }) {
+      const { state, error, setState } = useBridgeState(config);
+      const [nameDraft, setName] = React.useState(null);
+      const [draft, setDraft] = React.useState({});
+      const [busy, setBusy] = React.useState('');
       const [notice, setNotice] = React.useState(null);
-      const initialized = React.useRef(false);
-      React.useEffect(() => {
-        if (!state || initialized.current) return;
-        initialized.current = true;
-        if (state.host?.hostName) setHostName(state.host.hostName);
-        if (state.client?.clientName && !config.clientName) setClientName(state.client.clientName);
-        if (state.client?.delivery) setDelivery((current) => ({ ...current, ...state.client.delivery, token: '' }));
-      }, [state, config.clientName]);
-      const loadError = error && h('p', { role: 'alert', style: { color: 'var(--dsw-alias-state-error-primary)' } }, error);
-      if (!state) return loadError || h('p', { role: 'status' }, '正在读取桥接状态…');
-      const post = async (path, payload, message) => {
+      const clientView = config.mode === 'client';
+      const own = state?.client;
+      const saved = own?.delivery || {};
+      const name = nameDraft ?? (clientView ? own?.clientName : state?.host?.hostName) ?? '';
+      const mode = draft.mode ?? (config.browser && saved.mode === 'fallback' ? 'push' : saved.mode) ?? 'ws';
+      const provider = draft.provider ?? saved.provider ?? 'bark';
+      const external = mode !== 'ws';
+      const change = (key) => (value) => { setDraft((current) => ({ ...current, [key]: value })); setNotice(null); };
+      const modes = [['ws', t(config.browser ? 'off' : 'realtime')], ['push', t('push')], ...(config.browser ? [] : [['fallback', t('fallback')]])];
+      const modeLabel = (delivery, browser) => delivery === 'push' ? t('push') : delivery === 'fallback' ? t('fallback') : t(browser ? 'off' : 'realtime');
+      const action = async (key, path, payload, success, after) => {
+        setBusy(key);
+        setNotice(null);
         try {
           const response = await fetch(`${PREFIX}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
           const value = await response.json();
           if (!response.ok || value.ok === false) throw new Error(value.error || `HTTP ${response.status}`);
-          setNotice({ message, error: false });
-        } catch (cause) { setNotice({ message: cause.message || String(cause), error: true }); }
+          after?.(value);
+          setNotice({ key, message: success });
+        } catch (cause) { setNotice({ key, message: cause.message || String(cause), error: true }); }
+        finally { setBusy(''); }
       };
-      const saveHost = () => post('/host/name', { hostName }, 'Host 名称已保存');
-      const saveClient = () => post(`/clients/${encodeURIComponent(config.clientId)}/name`, { clientName }, 'Client 名称已保存');
-      const saveDelivery = () => post('/delivery', { clientId: config.clientId, delivery }, '通知配置已保存');
-      const testDelivery = () => post('/test-notification', { clientId: config.clientId }, '测试通知已发送');
-      const input = (value, onChange, type = 'text') => h('input', { value, type, onChange: (event) => onChange(event.target.value), style: { width: '100%', boxSizing: 'border-box', margin: '4px 0 8px', padding: 6, border: '1px solid var(--dsw-alias-border-l1)', borderRadius: 5 } });
-      const row = (label, content) => h('label', { style: { display: 'block', fontSize: 12, marginTop: 8 } }, label, content);
-      const clients = state?.clients || [];
-      return h(React.Fragment, null,
-        loadError,
-        state?.host && h('div', { style: { fontSize: 12, marginTop: 8 } }, `Host: ${state.host.hostName} · ${state.host.hostId}`),
-        config.mode !== 'client' && h('section', null,
-          row('Host 名称', input(hostName, setHostName)),
-          button('保存 Host 名称', saveHost),
-          h('h4', null, 'Client 列表'),
-          clients.map((client) => h('div', { key: client.clientId, style: { padding: 8, margin: '5px 0', background: 'var(--dsw-alias-bg-layer-2)', borderRadius: 6 } }, `${client.clientName} · ${client.clientId.slice(0, 8)}`, h('br'), `状态：${client.lastSeen || '未连接'} · ${client.delivery?.mode || 'ws'}`)),
-        ),
-        config.mode === 'client' && h('section', null,
-          row('Client 名称', input(clientName, setClientName)), button('保存 Client 名称', saveClient),
-          row('投递模式', h('select', { value: delivery.mode || 'ws', onChange: (event) => setDelivery({ ...delivery, mode: event.target.value }), style: { width: '100%', padding: 6 } }, h('option', { value: 'ws' }, 'WebSocket'), h('option', { value: 'push' }, '外部推送'), h('option', { value: 'fallback' }, 'WS / 推送回退'))),
-          row('Provider', h('select', { value: delivery.provider || 'bark', onChange: (event) => setDelivery({ ...delivery, provider: event.target.value }), style: { width: '100%', padding: 6 } }, h('option', { value: 'bark' }, 'Bark'), h('option', { value: 'webhook' }, '通用 Webhook'))),
-          row('Endpoint（已保存：脱敏显示）', input(delivery.endpoint || '', (value) => setDelivery({ ...delivery, endpoint: value }))),
-          row('Token / Key（只写入 Host）', input(delivery.token || '', (value) => setDelivery({ ...delivery, token: value }), 'password')),
-          row('Webhook body 模板（可选）', input(delivery.bodyTemplate || '', (value) => setDelivery({ ...delivery, bodyTemplate: value }))),
-          h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 } }, button('保存配置', saveDelivery), button('发送测试通知', testDelivery)),
-        ),
-        notice && h('p', { role: notice.error ? 'alert' : 'status', style: { fontSize: 12, color: notice.error ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-state-success-primary)' } }, notice.message),
+      const saveName = () => action('name', clientView ? `/clients/${encodeURIComponent(config.clientId)}/name` : '/host/name', clientView ? { clientName: name.trim() } : { hostName: name.trim() }, t('nameSaved'), (value) => {
+        setState((current) => clientView ? { ...current, client: value.client } : { ...current, host: { ...current.host, hostName: value.hostName } });
+        setName(null);
+      });
+      const saveDelivery = () => {
+        const endpoint = draft.endpoint?.trim();
+        const token = draft.token?.trim();
+        const sameProvider = !saved.provider || provider === saved.provider;
+        let validEndpoint = false;
+        if (endpoint) {
+          try { const url = new URL(endpoint); validEndpoint = /^https?:$/.test(url.protocol) && !url.username && !url.password; } catch {}
+        }
+        if (external && (endpoint && !validEndpoint || provider === 'webhook' && !endpoint && !(sameProvider && saved.endpointLabel) || provider === 'bark' && !token && !(sameProvider && saved.hasToken))) {
+          setNotice({ key: 'delivery', message: t('invalidDelivery'), error: true });
+          return;
+        }
+        const delivery = { mode, provider: external ? provider : saved.provider || provider };
+        if (external && endpoint) delivery.endpoint = endpoint;
+        else if (external && !sameProvider && provider === 'bark') delivery.endpoint = '';
+        if (external && token && provider === 'bark') delivery.token = token;
+        if (external && provider === 'webhook' && draft.bodyTemplate !== undefined) delivery.bodyTemplate = draft.bodyTemplate;
+        action('delivery', '/delivery', { clientId: config.clientId, delivery }, t('deliverySaved'), (value) => {
+          setState((current) => ({ ...current, client: { ...current.client, delivery: value.delivery } }));
+          setDraft({});
+        });
+      };
+      const feedback = (key) => notice && (key === 'delivery' ? notice.key !== 'name' : notice.key === key) && h('p', { role: notice.error ? 'alert' : 'status', className: notice.error ? 'dsh-bridge-error' : 'dsh-bridge-ok' }, notice.message);
+      const nameCard = card(t(clientView ? 'currentClient' : 'hostInfo'),
+        line([muted(clientView ? t('clientId') : t('hostId')), identifier(clientView ? config.clientId : state?.host?.hostId)]),
+        line([field(t(clientView ? 'clientName' : 'hostName'), input(name, (value) => { setName(value); setNotice(null); }, { maxLength: 128, disabled: !!busy })), button(busy === 'name' ? t('saving') : t('saveName'), saveName, !!busy || !name.trim() || name.trim() === (clientView ? own?.clientName : state?.host?.hostName), true)], 'dsh-bridge-actions'),
+        feedback('name'),
+      );
+      return h('section', { className: 'dsh-bridge' }, h('style', null, styles),
+        h('header', null, line([h('h2', null, t('title')), h('span', { className: 'dsh-bridge-badge' }, t(config.browser ? 'browser' : clientView ? 'tauri' : 'host'))], 'dsh-bridge-title'),
+          muted(t(config.browser ? 'browserHelp' : clientView ? 'clientHelp' : 'hostHelp'))),
+        error && status(error, true),
+        !state && !error && status(t('loading')),
+        state && (clientView ? !config.clientId ? status(t('noIdentity'), true) : !own ? status(t('joining')) : h(React.Fragment, null,
+          muted(`${t('connectedTo')} ${state.host.hostName}`), nameCard,
+          card(t('notifications'),
+            config.insecure && muted(t('httpWarning')),
+            h('fieldset', { disabled: !!busy, style: { display: 'grid', gap: 10, minWidth: 0, margin: 0, padding: 0, border: 0 }, 'aria-label': t('notifications') },
+            field(t('deliveryMode'), select(mode, change('mode'), modes)),
+            external && h(React.Fragment, null,
+              field(t('provider'), select(provider, change('provider'), [['bark', 'Bark'], ['webhook', 'Webhook']])),
+              field(t('endpoint'), input(draft.endpoint || '', change('endpoint'), { type: 'url', placeholder: provider === saved.provider && saved.endpointLabel || 'https://…', autoComplete: 'off' })),
+              provider === 'bark' ? field(t('token'), input(draft.token || '', change('token'), { type: 'password', placeholder: provider === saved.provider && saved.hasToken ? t('configured') : undefined, autoComplete: 'new-password' })) : field(t('template'), h('textarea', { rows: 3, value: draft.bodyTemplate ?? saved.bodyTemplate ?? '', onChange: (event) => change('bodyTemplate')(event.target.value) })),
+              muted(t('keepCredentials')))),
+            line([button(busy === 'delivery' ? t('saving') : t('saveDelivery'), saveDelivery, !!busy || !Object.keys(draft).length, true), external && button(busy === 'test' ? t('sending') : t('test'), () => action('test', '/test-notification', { clientId: config.clientId }, t('sent')), !!busy || Object.keys(draft).length > 0 || !saved.endpointLabel && !saved.hasToken)]),
+            external && muted(t('testHelp')),
+            feedback('delivery'),
+          ),
+        ) : h(React.Fragment, null, nameCard, card(t('clients'),
+          state.clients?.length ? h('ul', { className: 'dsh-bridge-list' }, state.clients.map((client) => h('li', { key: client.clientId },
+            line([h('strong', null, client.clientName), identifier(client.clientId)], 'dsh-bridge-title'),
+            muted([client.platform === 'browser' ? t('browser') : client.platform, modeLabel(client.delivery?.mode, client.platform === 'browser'), client.lastSeen ? new Date(client.lastSeen).toLocaleString() : t('neverSeen')].join(' · ')),
+          ))) : muted(t('emptyClients')),
+        ))),
       );
     }
+
+    const translations = {
+      en: {
+        title: 'Bridge management', host: 'Host', browser: 'Browser client', tauri: 'Tauri client',
+        hostHelp: 'Manage this host and review clients that have connected.',
+        browserHelp: 'This browser supports external push only. Its identity is saved for this address and browser profile.',
+        clientHelp: 'Manage this device and how it receives notifications.',
+        connectedTo: 'Connected to', hostInfo: 'Host details', currentClient: 'This device', clients: 'Registered clients',
+        hostId: 'Host ID', clientId: 'Client ID', hostName: 'Host name', clientName: 'Device name',
+        neverSeen: 'No recent activity', emptyClients: 'No clients yet. Open this host from a remote browser or the Tauri app to register a device.',
+        loading: 'Loading bridge status…', joining: 'Waiting for the host to register this client…',
+        noIdentity: 'Device identity is unavailable. Allow site storage for this address and reload, or reopen the host in the Tauri app.',
+        notifications: 'Notifications', deliveryMode: 'Delivery', provider: 'Provider', endpoint: 'Endpoint URL',
+        token: 'Bark key', template: 'Webhook body template (optional)', configured: 'Saved on the host',
+        keepCredentials: 'Leave the address or key blank to keep the saved value when using the same provider.',
+        httpWarning: 'This page uses unencrypted HTTP. Prefer HTTPS before entering an endpoint or key.',
+        off: 'Off', realtime: 'In-app via WebSocket', push: 'External push', fallback: 'External push when disconnected',
+        saveName: 'Save name', saving: 'Saving…', nameSaved: 'Name saved.', saveDelivery: 'Save notifications', deliverySaved: 'Notification settings saved.',
+        invalidDelivery: 'Enter a valid HTTP(S) endpoint for Webhook or a key for Bark.', test: 'Send test', sending: 'Sending…', sent: 'Test notification sent.', testHelp: 'Save your changes before sending a test.',
+      },
+      zh: {
+        title: '桥接管理', host: '主机', browser: '浏览器客户端', tauri: 'Tauri 客户端',
+        hostHelp: '管理当前主机，并查看已连接过的客户端。',
+        browserHelp: '浏览器仅支持外部推送。设备身份保存在此访问地址和浏览器配置中。',
+        clientHelp: '管理当前设备及其通知投递方式。',
+        connectedTo: '已连接主机：', hostInfo: '主机信息', currentClient: '当前设备', clients: '已登记的客户端',
+        hostId: '主机 ID', clientId: '客户端 ID', hostName: '主机名称', clientName: '设备名称',
+        neverSeen: '暂无活动记录', emptyClients: '还没有客户端。用远程浏览器或 Tauri 外壳打开此主机后，设备会出现在这里。',
+        loading: '正在读取桥接状态…', joining: '正在等待主机登记此客户端…',
+        noIdentity: '无法读取设备身份。请允许此地址保存站点数据并刷新，或从 Tauri 外壳重新打开主机。',
+        notifications: '通知设置', deliveryMode: '投递方式', provider: '推送服务', endpoint: '服务地址',
+        token: 'Bark 密钥', template: 'Webhook 请求体模板（可选）', configured: '已保存在主机',
+        keepCredentials: '使用同一推送服务时，地址和密钥留空会保留已保存的值。',
+        httpWarning: '当前使用未加密的 HTTP。建议改用 HTTPS 后再填写服务地址或密钥。',
+        off: '关闭桥接通知', realtime: '应用内通知（WebSocket）', push: '外部推送', fallback: '应用断开时使用外部推送',
+        saveName: '保存名称', saving: '保存中…', nameSaved: '名称已保存。', saveDelivery: '保存通知设置', deliverySaved: '通知设置已保存。',
+        invalidDelivery: '请填写有效的 HTTP(S) 服务地址（Webhook）或密钥（Bark）。', test: '发送测试通知', sending: '发送中…', sent: '测试通知已发送。', testHelp: '测试通知使用已保存的配置，请先保存更改。',
+      },
+    };
 
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
         const config = params();
-        const cleanupClaim = installPromptClaim(null, config);
+        const cleanupClaim = config.clientId ? installPromptClaim(config) : () => {};
         const cleanupPresence = (() => {
           if (!config.clientId) return () => {};
-          const heartbeat = () => fetch(`${PREFIX}/presence`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clientId: config.clientId, foreground: document.visibilityState === 'visible', visible: document.visibilityState === 'visible', activeSessionId: activeSessionId(), updatedAt: new Date().toISOString() }) }).catch(() => {});
+          const heartbeat = () => fetch(`${PREFIX}/presence`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clientId: config.clientId, foreground: document.visibilityState === 'visible' && (!config.browser || document.hasFocus()), visible: document.visibilityState === 'visible', activeSessionId: activeSessionId() }) }).catch(() => {});
           heartbeat();
           const timer = setInterval(heartbeat, 5000);
           window.addEventListener('focus', heartbeat);
@@ -138,13 +261,10 @@ window.__ModuleLoader__.load({
           return () => { clearInterval(timer); window.removeEventListener('focus', heartbeat); window.removeEventListener('blur', heartbeat); document.removeEventListener('visibilitychange', heartbeat); };
         })();
         const id = 'dsh-client-bridge';
-        const disposeLocale = ctx.locale.register(id, { en: { title: 'Bridge management' }, zh: { title: '桥接管理' } });
+        const disposeLocale = ctx.locale.register(id, translations);
         const t = ctx.locale.bind(id);
         const disposeSettings = ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id, order: 999, label: () => t('title') }, () =>
-          h('section', { style: { overflowWrap: 'anywhere' } },
-            h('h2', null, t('title')),
-            h(BridgePanel, { config }),
-          ),
+          h(BridgePanel, { config, t }),
         ));
         ctx.effect(() => () => { cleanupClaim(); cleanupPresence(); disposeSettings(); disposeLocale(); });
       },

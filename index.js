@@ -7,6 +7,7 @@ import { createRoundTracker } from './rounds.js';
 import { acceptKey, WebSocketPeer } from './websocket.js';
 
 const PREFIX = '/_dsh-bridge';
+const browserClientId = /^browser-[a-f0-9]{32}$/;
 
 async function readBody(request, maxBytes = 256 * 1024) {
   const chunks = [];
@@ -104,6 +105,7 @@ export function apply(ctx, config = {}) {
       return { delivered: false, reason: 'active-session' };
     }
     const mode = client.delivery?.mode || 'ws';
+    if (mode === 'ws' && client.platform === 'browser') return { delivered: false, reason: 'browser-push-disabled' };
     const wsOnline = peers.has(clientId);
     if (mode === 'ws' || mode === 'fallback' && wsOnline) {
       rememberEvent(clientId, event);
@@ -203,7 +205,22 @@ export function apply(ctx, config = {}) {
         ensureClient(state, body.clientId);
         return json(response, 200, { ok: true, claim: result });
       }
-      if (suffix === '/presence') { tracker.setPresence(body.clientId, body); return json(response, 200, { ok: true }); }
+      if (suffix === '/presence') {
+        const { clientId, foreground, visible, activeSessionId } = body;
+        if (typeof clientId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(clientId)) throw new Error('invalid clientId');
+        const lastSeen = new Date().toISOString();
+        if (browserClientId.test(clientId)) {
+          const client = ensureClient(state, clientId, { platform: 'browser', lastSeen });
+          if (!client.nameRevision && client.clientName === `设备-${clientId.slice(0, 6)}`) client.clientName = `Browser ${clientId.slice(-6)}`;
+        } else if (Object.hasOwn(state.clients, clientId)) {
+          state.clients[clientId].lastSeen = lastSeen;
+        }
+        tracker.setPresence(clientId, {
+          foreground: foreground === true, visible: visible === true,
+          activeSessionId: typeof activeSessionId === 'string' ? activeSessionId.slice(0, 128) : null,
+        });
+        return json(response, 200, { ok: true });
+      }
       if (suffix === '/delivery') { const client = updateDelivery(body.clientId, body.delivery || body); return json(response, 200, { ok: true, delivery: publicDelivery(client.delivery) }); }
       if (suffix === '/ack') { delete state.pendingEvents[body.clientId]?.[body.eventId]; save(); return json(response, 200, { ok: true }); }
       if (suffix === '/host/name') {
