@@ -182,17 +182,29 @@ window.__ModuleLoader__.load({
       .dsh-bridge-ok { color:var(--dsw-alias-state-success-primary); }
       .dsh-bridge-list { display:grid; gap:8px; margin:0; padding:0; list-style:none; }
       .dsh-bridge-list li { padding-top:8px; border-top:1px solid var(--dsw-alias-border-l1); }
+      .dsh-bridge-client-row { align-items:center; gap:8px 16px; }
+      .dsh-bridge-client-info { display:grid; gap:3px; flex:1 1 10rem; min-width:0; }
+      .dsh-bridge-client-actions { align-items:center; margin-inline-start:auto; }
+      .dsh-bridge button.dsh-bridge-remove { background:transparent; color:var(--dsw-alias-label-secondary); }
+      .dsh-bridge button.dsh-bridge-remove:is(:hover:not(:disabled), [aria-expanded="true"]) { background:var(--dsw-alias-bg-layer-2); color:var(--dsw-alias-state-error-primary); }
+      .dsh-bridge-confirm { display:grid; gap:8px; margin-block:10px 2px; padding:12px; border:1px solid var(--dsw-alias-border-l1); border-inline-start:3px solid var(--dsw-alias-state-error-primary); border-radius:8px; background:var(--dsw-alias-bg-layer-2); }
+      .dsh-bridge-confirm h4 { margin:0; font-size:14px; font-weight:650; }
+      .dsh-bridge-confirm-actions { justify-content:flex-end; }
+      .dsh-bridge-confirm-actions [role="status"] { margin-inline-end:auto; }
+      .dsh-bridge button.dsh-bridge-destructive { color:var(--dsw-alias-state-error-primary); border-color:currentColor; }
+      .dsh-bridge button.dsh-bridge-destructive:hover:not(:disabled) { background:color-mix(in srgb, var(--dsw-alias-state-error-primary) 9%, var(--dsw-alias-bg-base)); }
     `;
     const line = (children, extra = '') => h('div', { className: `dsh-bridge-line ${extra}` }, ...children);
     const muted = (message) => h('p', { className: 'dsh-bridge-muted' }, message);
     const card = (title, ...children) => h('section', { className: 'dsh-bridge-card' }, h('h3', null, title), ...children);
-    const identifier = (id) => h('code', { title: id, className: 'dsh-bridge-id' }, id ? id.slice(-8) : '—');
+    const identifier = (id, full = false) => h('code', { title: id, className: 'dsh-bridge-id' }, (full ? id : id?.slice(-8)) || '—');
     const status = (message, error = false) => h('p', { role: error ? 'alert' : 'status', className: `dsh-bridge-status ${error ? 'dsh-bridge-error' : ''}` }, message);
     const field = (label, control) => h('label', { className: 'dsh-bridge-field' }, label, control);
     const button = (label, onClick, disabled, primary, props) => h('button', { type: 'button', onClick, disabled, 'data-primary': primary || undefined, ...props }, label);
     const input = (value, onChange, props = {}) => h('input', { value, onChange: (event) => onChange(event.target.value), ...props });
     const select = (value, onChange, options) => h('select', { value, onChange: (event) => onChange(event.target.value) }, options.map(([key, label]) => h('option', { key, value: key }, label)));
     const focus = (element) => element?.focus();
+    const focusIfLost = (element) => { if (element && element.ownerDocument.activeElement === element.ownerDocument.body) element.focus(); };
 
     function BridgePanel({ config, t }) {
       const { state, error, setState } = useBridgeState(config);
@@ -203,8 +215,13 @@ window.__ModuleLoader__.load({
       const [testScene, setTestScene] = React.useState('attention');
       const [removeId, setRemoveId] = React.useState('');
       const removeDescription = React.useId();
+      const removeTitle = `${removeDescription}-title`;
+      const removeRegion = `${removeDescription}-confirm`;
       const messageDescription = React.useId();
       const clientView = config.mode === 'client';
+      const removeTarget = !clientView && state?.canManageClients && state.clients?.find((client) => client.clientId === removeId);
+      // A device removed elsewhere may register again using the same ID.
+      if (removeId && !removeTarget) setRemoveId('');
       const own = state?.client;
       const saved = own?.delivery || {};
       const name = nameDraft ?? (clientView ? own?.clientName : state?.host?.hostName) ?? '';
@@ -261,7 +278,13 @@ window.__ModuleLoader__.load({
         setState((current) => ({ ...current, clients: current.clients.filter((item) => item.clientId !== clientId) }));
         setRemoveId('');
       });
-      const feedback = (key) => notice && (key === 'delivery' ? notice.key !== 'name' : notice.key === key) && h('p', { role: notice.error ? 'alert' : 'status', className: notice.error ? 'dsh-bridge-error' : 'dsh-bridge-ok', ...(key === 'remove' && { tabIndex: -1, ref: focus }) }, notice.message);
+      const cancelRemoval = (event) => {
+        if (busy) return;
+        event.currentTarget.closest('li')?.querySelector('button[aria-expanded]')?.focus();
+        setRemoveId('');
+        setNotice(null);
+      };
+      const feedback = (key) => notice && (key === 'delivery' ? notice.key !== 'name' : notice.key === key) && h('p', { role: notice.error ? 'alert' : 'status', className: notice.error ? 'dsh-bridge-error' : 'dsh-bridge-ok', ...(key === 'remove' && { tabIndex: -1, ref: focusIfLost }) }, notice.message);
       const nameCard = card(t(clientView ? 'currentClient' : 'hostInfo'),
         line([muted(clientView ? t('clientId') : t('hostId')), identifier(clientView ? config.clientId : state?.host?.hostId)]),
         line([field(t(clientView ? 'clientName' : 'hostName'), input(name, (value) => { setName(value); setNotice(null); }, { maxLength: 128, disabled: !!busy })), button(busy === 'name' ? t('saving') : t('saveName'), saveName, !!busy || !name.trim() || name.trim() === (clientView ? own?.clientName : state?.host?.hostName), true)], 'dsh-bridge-actions'),
@@ -312,21 +335,38 @@ window.__ModuleLoader__.load({
             external && muted(t('testHelp')),
             feedback('delivery'),
           ),
-        ) : h(React.Fragment, null, nameCard, card(t('clients'),
-           state.clients?.length ? h('ul', { className: 'dsh-bridge-list' }, state.clients.map((client) => h('li', { key: client.clientId },
-             line([h('strong', null, client.clientName), identifier(client.clientId)], 'dsh-bridge-title'),
-             muted([client.platform === 'browser' ? t('browser') : client.platform, modeLabel(client.delivery?.mode, client.platform === 'browser'), client.lastSeen ? new Date(client.lastSeen).toLocaleString() : t('neverSeen')].join(' · ')),
-             state.canManageClients && button(t('removeClient'), () => { setRemoveId(removeId === client.clientId ? '' : client.clientId); setNotice(null); }, !!busy, false, {
-               'aria-expanded': removeId === client.clientId, 'aria-label': `${t('removeClient')} · ${client.clientName}`,
-             }),
-             state.canManageClients && removeId === client.clientId && line([
-               h('p', { className: 'dsh-bridge-muted', id: removeDescription }, t('removeConfirm')),
-               button(t(busy === 'remove' ? 'removing' : 'confirmRemove'), () => removeClient(client.clientId), !!busy, false, { className: 'dsh-bridge-error', 'aria-describedby': removeDescription }),
-               button(t('cancel'), (event) => { event.currentTarget.closest('li')?.querySelector('button[aria-expanded]')?.focus(); setRemoveId(''); }, !!busy),
-             ], 'dsh-bridge-actions'),
-           ))) : muted(t('emptyClients')),
-           !state.canManageClients && muted(t('localAdminOnly')),
-           feedback('remove'),
+         ) : h(React.Fragment, null, nameCard, card(t('clients'),
+            !(removeTarget && notice?.error) && feedback('remove'),
+            state.clients?.length ? h('ul', { className: 'dsh-bridge-list' }, state.clients.map((client) => {
+              const confirming = removeTarget === client;
+              return h('li', { key: client.clientId },
+                line([
+                  h('div', { className: 'dsh-bridge-client-info' }, h('strong', null, client.clientName),
+                    muted([client.platform === 'browser' ? t('browser') : client.platform, modeLabel(client.delivery?.mode, client.platform === 'browser'), client.lastSeen ? new Date(client.lastSeen).toLocaleString() : t('neverSeen')].join(' · '))),
+                  line([identifier(client.clientId),
+                    state.canManageClients && button(t('removeClient'), () => { setRemoveId(confirming ? '' : client.clientId); setNotice(null); }, !!busy, false, {
+                      className: 'dsh-bridge-remove', 'aria-expanded': confirming, 'aria-controls': confirming ? removeRegion : undefined,
+                      'aria-label': `${t('removeClient')} · ${client.clientName}`,
+                    }),
+                  ], 'dsh-bridge-client-actions'),
+                ], 'dsh-bridge-client-row'),
+                confirming && h('section', {
+                  id: removeRegion, className: 'dsh-bridge-confirm', 'aria-labelledby': removeTitle, 'aria-describedby': removeDescription,
+                  onKeyDown: (event) => { if (event.key === 'Escape') { event.stopPropagation(); cancelRemoval(event); } },
+                },
+                  h('h4', { id: removeTitle }, t('removeQuestion')),
+                  line([h('strong', null, client.clientName), identifier(client.clientId, true)]),
+                  h('p', { className: 'dsh-bridge-muted', id: removeDescription }, t('removeConfirm')),
+                  notice?.error && feedback('remove'),
+                  line([
+                    h('span', { role: 'status', className: 'dsh-bridge-muted' }, busy === 'remove' ? t('removing') : ''),
+                    button(t('cancel'), cancelRemoval, !!busy, false, { ref: focus }),
+                    button(t('confirmRemove'), () => removeClient(client.clientId), !!busy, false, { className: 'dsh-bridge-destructive', 'aria-describedby': removeDescription }),
+                  ], 'dsh-bridge-confirm-actions'),
+                ),
+              );
+            })) : muted(t('emptyClients')),
+            !state.canManageClients && muted(t('localAdminOnly')),
         ))),
       );
     }
@@ -338,7 +378,7 @@ window.__ModuleLoader__.load({
         messageTemplate: 'Message template (plain text, optional)', fillDefaultMessage: 'Insert default message', messageTemplateHelp: 'For DingTalk and Bark, leave blank to use the default shown above. {{type}} is the notification status, and {{title}} includes the status and session title. Other placeholders: {{sessionTitle}}, {{summary}}, {{hostName}}, {{time}}, {{eventType}}, {{result}}, {{sessionId}}. Fields not present in an event may be empty.',
         templateHelp: 'Without a JSON template, generic Webhooks send the unchanged event, plus a message field only when the text template is set. A custom JSON object or array replaces the entire request body; it can use all text placeholders, {{message}} for the rendered text, or unquoted {{event}} for the original event.', templateExample: 'Use this example',
         messageNotUsed: 'The JSON template does not use the message text. Add {{message}} to the JSON template, or clear the JSON template to use the default request body.',
-        removeClient: 'Remove client', removeConfirm: 'Delete this client’s Host registration, notification settings, and pending notifications? This does not revoke access. If it stays active, it may register again with defaults.', confirmRemove: 'Confirm removal', removing: 'Removing…', cancel: 'Cancel', removeDone: 'Client registration removed. Active clients may register again automatically.', localAdminOnly: 'Removing clients requires local operator access from the Host’s DSH page.',
+        removeClient: 'Remove', removeQuestion: 'Remove this client?', removeConfirm: 'This clears the client’s registration, notification settings, and pending notifications on this Host. Access is not revoked; an active client may register again with default settings.', confirmRemove: 'Remove client', removing: 'Removing…', cancel: 'Cancel', removeDone: 'Client registration removed. Active clients may register again automatically.', localAdminOnly: 'Removing clients requires local operator access from the Host’s DSH page.',
         title: 'Bridge management', host: 'Host', browser: 'Browser client', tauri: 'Tauri client',
         hostHelp: 'Manage this host and review clients that have connected.',
         browserHelp: 'This browser supports external push only. Its identity is saved for this address and browser profile.',
@@ -362,7 +402,7 @@ window.__ModuleLoader__.load({
         messageTemplate: '消息正文模板（纯文本，可选）', fillDefaultMessage: '填入默认正文', messageTemplateHelp: '钉钉和 Bark 在正文模板留空时使用上面显示的默认格式。{{type}} 为通知类型（轮次完成／需要处理／轮次未完成），{{title}} 包含类型和会话标题。还可用 {{sessionTitle}}、{{summary}}、{{hostName}}、{{time}}、{{eventType}}、{{result}}、{{sessionId}}；事件中没有的字段可能为空。',
         templateHelp: '不填写 JSON 模板时，通用 Webhook 发送原始事件；填写正文模板才额外添加 message 字段。自定义 JSON 对象或数组会替换整个请求体，可以用正文占位符、用 {{message}} 引入展开后的正文，或用不加引号的 {{event}} 引入原始事件。', templateExample: '使用此示例',
         messageNotUsed: '当前 JSON 模板不会发送上面的正文。请在 JSON 模板中加入 {{message}}，或清空 JSON 模板以使用默认请求体。',
-        removeClient: '移除客户端', removeConfirm: '删除此客户端在主机上的登记、通知设置和待投递通知？此操作不会撤销访问授权，仍在线的客户端可能会以默认设置重新登记。', confirmRemove: '确认移除', removing: '正在移除…', cancel: '取消', removeDone: '已移除客户端记录；仍在线时可能会自动重新登记。', localAdminOnly: '只有在主机本机打开 DSH 的操作者才能移除客户端。',
+        removeClient: '移除', removeQuestion: '移除此客户端？', removeConfirm: '将清除此客户端在此主机上的登记、通知设置和待投递通知。不会撤销访问授权；仍在线的客户端可能用默认设置重新登记。', confirmRemove: '确认移除', removing: '正在移除…', cancel: '取消', removeDone: '已移除客户端记录；仍在线时可能会自动重新登记。', localAdminOnly: '只有在主机本机打开 DSH 的操作者才能移除客户端。',
         title: '桥接管理', host: '主机', browser: '浏览器客户端', tauri: 'Tauri 客户端',
         hostHelp: '管理当前主机，并查看已连接过的客户端。',
         browserHelp: '浏览器仅支持外部推送。设备身份保存在此访问地址和浏览器配置中。',

@@ -15,6 +15,7 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
   let render;
   let hook;
   let attachWorkspace;
+  let removalResponse;
   const states = new Map();
   const React = {
     createElement: (type, props, ...children) => ({ type, props, children }),
@@ -54,6 +55,11 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
       const action = init.headers?.['x-dsh-bridge-action'];
       const body = JSON.parse(init.body);
       requests.push({ path, body, ...(action && { action }) });
+      if (action === 'remove-client' && removalResponse) {
+        const pending = removalResponse;
+        removalResponse = undefined;
+        return pending;
+      }
       const saved = path === '/_dsh-bridge/delivery' && { delivery: { ...states.get(0).client.delivery, ...body.delivery } };
       return { ok: true, json: async () => ({ ok: true, ...saved }) };
     },
@@ -79,6 +85,8 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
     return controls(panel.type(panel.props));
   }, buttons(delivery, state) {
     return Object.fromEntries(this.controls('button', delivery, state).map(({ children, props }) => [children[0], props]));
+  }, respondToRemoval(response) {
+    removalResponse = response;
   }, identify(clientId) {
     scope.__DSH_CLIENT_ID__ = clientId;
     scope.__DSH_CLIENT_MODE__ = 'client';
@@ -223,15 +231,44 @@ for (const host of ['http://127.0.0.1:3081', 'http://localhost:3081', 'http://[:
   local.stop();
 }
 const operator = start('dsh-app://app/');
-const registered = { host: { hostName: 'Host' }, clients: [{ clientId: 'remote', clientName: 'Remote' }] };
-assert.equal(operator.buttons(undefined, registered)['移除客户端'], undefined, 'a Host-shaped page without the mark cannot remove a client');
-operator.buttons(undefined, { ...registered, canManageClients: true })['移除客户端'].onClick();
-const confirmation = operator.buttons();
-assert.equal(confirmation['移除客户端']['aria-expanded'], true);
-assert.equal(confirmation['确认移除']['aria-describedby'], 'fixture-description');
-await confirmation['确认移除'].onClick();
-assert.deepEqual(operator.requests, [{ path: '/_dsh-bridge/clients/remote/remove', body: {}, action: 'remove-client' }]);
-assert.equal(operator.buttons()['移除客户端'], undefined);
+const phoneId = 'registered-phone-01';
+const registered = { host: { hostName: 'Host' }, clients: [{ clientId: 'remote', clientName: 'Remote' }, { clientId: phoneId, clientName: 'Phone' }] };
+const managed = { ...registered, canManageClients: true };
+const removeButtons = (state) => operator.controls('button', undefined, state).filter(({ props }) => props['aria-expanded'] !== undefined).map(({ props }) => props);
+assert.deepEqual(removeButtons(registered), [], 'a Host-shaped page without the mark cannot remove a client');
+const [removeRemote, removePhone] = removeButtons(managed);
+removeRemote.onClick();
+assert.deepEqual(operator.controls('h4').map(({ children }) => children[0]), ['移除此客户端？']);
+assert.equal(operator.buttons()['确认移除']['aria-describedby'], 'fixture-description');
+let focused = 0;
+const currentTarget = { closest: () => ({ querySelector: () => ({ focus: () => { focused++; } }) }) };
+operator.buttons()['取消'].onClick({ currentTarget });
+assert.equal(focused, 1, 'cancel returns focus to the row trigger');
+assert.equal(operator.buttons()['确认移除'], undefined);
+assert.deepEqual(operator.requests, [], 'opening and canceling must not remove a client');
+removePhone.onClick();
+assert.ok(operator.controls('code').some(({ children }) => children[0] === phoneId));
+removeButtons({ ...managed, clients: [managed.clients[0]] });
+assert.deepEqual(removeButtons(managed).map((props) => props['aria-expanded']), [false, false], 'a re-registered client must not reopen an old confirmation');
+
+removeRemote.onClick();
+removePhone.onClick();
+assert.deepEqual(removeButtons().map((props) => props['aria-expanded']), [false, true]);
+const pending = Promise.withResolvers();
+operator.respondToRemoval(pending.promise);
+const removal = operator.buttons()['确认移除'].onClick();
+assert.ok(operator.controls('span').some(({ props, children }) => props?.role === 'status' && children[0] === '正在移除…'));
+assert.equal(operator.buttons()['确认移除'].disabled, true);
+assert.equal(operator.buttons()['取消'].disabled, true);
+pending.resolve({ ok: false, json: async () => ({ error: 'fixture refused removal' }) });
+await removal;
+assert.equal(operator.controls('p').find(({ props }) => props?.role === 'alert').children[0], 'fixture refused removal');
+assert.equal(operator.buttons()['确认移除'].disabled, false);
+await operator.buttons()['确认移除'].onClick();
+assert.deepEqual(operator.requests, Array(2).fill({ path: `/_dsh-bridge/clients/${phoneId}/remove`, body: {}, action: 'remove-client' }));
+assert.deepEqual(removeButtons().map((props) => props['aria-label']), ['移除 · Remote']);
+assert.equal(operator.buttons()['确认移除'], undefined);
+assert.ok(operator.controls('p').some(({ props, children }) => props?.role === 'status' && children[0].startsWith('已移除客户端记录')));
 operator.stop();
 const blockedStorage = start(http, { getItem() { throw new Error('blocked'); } });
 assert.equal(blockedStorage.requests.length, 0);
