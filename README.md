@@ -26,6 +26,7 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" --test test/webserver-runtime.test
 - `POST /_dsh-bridge/claim`
 - `POST /_dsh-bridge/presence`
 - `POST /_dsh-bridge/delivery`
+- `POST /_dsh-bridge/clients/:clientId/delivery/reset`（仅主机本机操作者）
 - `POST /_dsh-bridge/ack`
 - `GET /_dsh-bridge/state`
 - `WS /_dsh-bridge/ws`
@@ -33,4 +34,15 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" --test test/webserver-runtime.test
 
 Host 侧保存推送凭据；Client 只收到脱敏投递配置。
 
-从 Chrome 等浏览器通过局域网打开 DSH 后，在「设置 → 桥接管理」管理当前浏览器。浏览器身份按站点（协议、地址和端口）和浏览器配置保存，刷新不变；换地址、换浏览器配置或清除站点数据会登记为另一台客户端。浏览器可配置 Bark 或 Webhook 外部通知，不使用 Tauri 的应用内通知通道。本机回环地址仍显示主机管理；Tauri 继续使用外壳注入的身份。
+从 Chrome 等浏览器通过局域网打开 DSH 后，在「设置 → 桥接管理」管理当前浏览器。浏览器身份按站点（协议、地址和端口）和浏览器配置保存，刷新不变；换地址、换浏览器配置或清除站点数据会登记为另一台客户端。浏览器仅支持外部推送；原生客户端可以为完成、待处理、异常分别选择静音或系统默认提示音，保存后可按场景测试。是否弹出横幅或播放声音仍受系统通知设置控制。
+
+从主机本机打开 DSH，在「设置 → 桥接管理 → 已登记的客户端」可重置单个设备的通知设置。不删除设备或断开连接，只清除外部推送地址、凭据、模板和声音偏好，恢复默认投递。重置要求 DSH 远程网关提供可信本机操作者标记，远程访问或缺少标记时不可用。
+
+## 钉钉机器人和 Webhook
+
+- **钉钉群机器人**：选择外部推送，服务选「钉钉群机器人」，粘贴完整机器人 Webhook 地址（含 `access_token`），不需要写模板。启用钉钉「加签」时填入对应密钥；使用关键词安全设置时可配置 `DSH`。如果启用了 IP 白名单，放行的是 **Host 的公网出口 IP**。保存后点击「测试外部推送」。Host 遇到钉钉业务错误会返回错误码，不会仅凭 HTTP 200 报成功。现有钉钉地址如果配置在通用 Webhook 下且模板为空，也会自动发送钉钉文本格式；要加签请改用专用选项。
+- **通用 Webhook**：模板留空时发送完整通知事件。也可按接收方协议写 JSON；字符串内支持 `{{title}}`、`{{summary}}`、`{{sessionTitle}}`、`{{hostName}}`，不加引号的 `{{event}}` 插入整个事件对象。变量会自动做 JSON 转义。例如：
+
+  ```json
+  {"title":"{{title}}","message":"{{sessionTitle}}：{{summary}}"}
+  ```

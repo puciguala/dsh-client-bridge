@@ -67,20 +67,24 @@ try {
   assert.equal((await request(`/clients/${clientId}/name`, { clientName: 'LAN Chrome' })).status, 200);
   const first = await request('/delivery', { clientId, delivery: { mode: 'push', provider: 'webhook', endpoint: 'https://example.test/hook?key=sample' } });
   assert.equal(first.body.delivery.endpointLabel, 'https://example.test/••••');
-  assert.equal((await request('/delivery', { clientId, delivery: { mode: 'push', provider: 'webhook', bodyTemplate: 'updated' } })).status, 200);
-  assert.equal(disk().clients[clientId].clientName, defaultName);
+  assert.equal((await request('/delivery', { clientId, delivery: { mode: 'push', provider: 'webhook', bodyTemplate: 'invalid' } })).status, 400);
+  const template = '{"text":"{{summary}}"}';
+  assert.equal((await request('/delivery', { clientId, delivery: { mode: 'push', provider: 'webhook', bodyTemplate: template } })).status, 200);
+  assert.equal(disk().clients[clientId].delivery.bodyTemplate, template, 'explicit settings are written immediately');
+  assert.equal((await request(`/clients/${clientId}/name`, { clientName: 'Skipped write' })).status, 200);
+  assert.equal((await request(`/clients/${clientId}/name`, { clientName: 'LAN Chrome' })).status, 200);
   tick += 5000;
-  assert.equal(disk().clients[clientId].clientName, defaultName);
+  const beforeHeartbeat = disk();
   await request('/presence', { clientId, visible: true, foreground: true, activeSessionId: 'visible' });
-  assert.equal(disk().clients[clientId].clientName, defaultName, 'an ordinary heartbeat must not flush skipped writes');
+  assert.deepEqual(disk(), beforeHeartbeat, 'an ordinary heartbeat must not flush skipped writes');
   const client = await readClient();
   assert.equal(client.clientName, 'LAN Chrome');
   assert.equal(client.delivery.endpointLabel, 'https://example.test/••••');
-  assert.equal(client.delivery.bodyTemplate, 'updated');
+  assert.equal(client.delivery.bodyTemplate, template);
   assert.equal(client.presence.activeSessionId, 'visible');
   await request('/host/name', { hostName: 'Updated host' });
   assert.equal(disk().clients[clientId].clientName, 'LAN Chrome');
-  assert.equal(disk().clients[clientId].delivery.bodyTemplate, 'updated');
+  assert.equal(disk().clients[clientId].delivery.bodyTemplate, template);
   assert.equal((await request('/presence', { clientId: {} })).status, 400);
 
   // Feed valid WebSocket control messages into the registered Host handler.

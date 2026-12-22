@@ -20,6 +20,11 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
   const tmp = mkdtempSync(join(tmpdir(), 'dsh-bridge-runtime-'));
   const config = { storagePath: join(tmp, 'state.json'), discoveryPort: '0' };
   const ctx = new Context();
+  const mark = ctx.on('webserver/request', (req, _res, next) => {
+    if (req.headers['x-fixture-local'] === 'yes') Object.defineProperty(req, Symbol.for('dsh-remote-mobile.local-operator'), { value: true });
+    return next();
+  });
+  ctx.provide('sessionTitle', { get: (session) => session.liveTitle && { title: session.liveTitle } });
   const off = ctx.on('webserver/authorize', (req, policy) => {
     assert.equal(policy, 'required');
     return req.headers['x-test-admission'] === 'yes' ? { kind: 'allow', peer: { signal: req.signal } } : { kind: 'deny', status: 401 };
@@ -71,13 +76,21 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     assert.equal((await post('/test-notification', { ...probe, clientId: 'not-registered' })).status, 404);
     assert.equal((await post('/clients/offline-client/name', { clientName: 'Offline' })).status, 200);
     assert.equal((await post('/test-notification', { ...probe, clientId: 'offline-client' })).status, 409);
+    const deliveryChanged = next('message');
+    const delivery = await post('/delivery', { clientId, delivery: { mode: 'ws', provider: 'dingtalk', endpoint: 'https://oapi.dingtalk.com/robot/send?access_token=fixture-only', token: 'SECfixture', sounds: { completed: true, error: true, attention: false } } });
+    const saved = await delivery.json();
+    assert.equal(delivery.status, 200);
+    assert.equal(JSON.parse((await deliveryChanged).data).type, 'delivery-updated');
+    assert.deepEqual(saved.delivery.sounds, { completed: true, error: true, attention: false });
+    assert.doesNotMatch(JSON.stringify(saved), /fixture|access_token/);
     const testNotification = next('message');
     assert.equal((await post('/test-notification', probe)).status, 200);
     const testEvent = JSON.parse((await testNotification).data);
     assert.deepEqual([testEvent.type, testEvent.hostId, testEvent.test, testEvent.sessionId, testEvent.eventId], ['needs-attention', hostId, true, undefined, undefined]);
+    assert.equal(testEvent.sound, false);
     assert.equal((await presence(false)).status, 200);
 
-    const agent = { id: sessionId };
+    const agent = { id: sessionId, session: { id: sessionId } };
     const target = scopeTarget(agent, agent);
     const endpoint = 'session/prompt';
     const wire = spec.methods[endpoint].parameters[0].name;
@@ -93,6 +106,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
         const { requestId: admittedId } = frame.payload.args[wire];
         // The real Session Controller echoes this argument as source.rpcId on admission.
         ctx.emit(target, 'agent/inbox/inserted', { agent, message: { source: { kind: 'user', rpcId: admittedId } } });
+        agent.session.liveTitle = '最新会话标题';
         ctx.emit(target, 'agent/status', { agent, status: 'idle' });
         return Response.json({ type: 'server-response', rpcId: frame.rpcId, result: { ok: true, value: { accepted: true } } });
       },
@@ -105,6 +119,20 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     assert.equal((await client.get('connection').rpc.call('/api', endpoint, { args: { [wire]: { sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: 'integration' }] } } })).ok, true);
     const event = JSON.parse((await notification).data);
     assert.deepEqual([event.type, event.hostId, event.sessionId], ['round-finished', hostId, sessionId]);
+    assert.deepEqual([event.sessionTitle, event.summary, event.sound], ['最新会话标题', '本轮已完成，打开会话查看结果。', true]);
+
+    const resetPath = `/clients/${clientId}/delivery/reset`;
+    assert.equal((await post(resetPath, {}, false)).status, 401);
+    const reset = (extra = {}) => fetch(`${url}${resetPath}`, { method: 'POST', headers: { ...headers, origin: new URL(url).origin, ...extra }, body: '{}' });
+    assert.equal((await reset()).status, 403, 'an authenticated client cannot act as a Host operator');
+    assert.equal((await reset({ 'x-fixture-local': 'yes', origin: 'https://unrelated.example' })).status, 403);
+    const resetNotice = next('message');
+    const resetReply = await reset({ 'x-fixture-local': 'yes' });
+    assert.equal(resetReply.status, 200);
+    assert.equal(JSON.parse((await resetNotice).data).type, 'delivery-updated');
+    const resetClient = (await resetReply.json()).client;
+    assert.deepEqual([resetClient.clientId, resetClient.clientName, resetClient.delivery.mode, resetClient.delivery.hasToken, resetClient.delivery.endpointLabel], [clientId, '我的客户端', 'ws', false, '']);
+    assert.doesNotMatch(readFileSync(config.storagePath, 'utf8'), /fixture-only|SECfixture/);
 
     const closed = next('close');
     await plugin.dispose();
@@ -117,6 +145,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     await plugin.dispose();
     await web.dispose();
     off();
+    mark();
     rmSync(tmp, { recursive: true, force: true });
   }
 });

@@ -26,9 +26,9 @@ export function saveJsonAtomic(filePath, value) {
 
 export function createStateSaver(filePath, state, now = () => performance.now()) {
   let lastWrite = -Infinity;
-  return () => {
-    if (now() - lastWrite < 5000) return;
-    // ponytail: no trailing flush; use a scheduled flush if the last mutation must survive an idle shutdown.
+  return (force = false) => {
+    if (!force && now() - lastWrite < 5000) return;
+    // ponytail: background records are best-effort; user settings force a durable write.
     saveJsonAtomic(filePath, state);
     lastWrite = now();
   };

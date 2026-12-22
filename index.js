@@ -1,14 +1,16 @@
 import os from 'node:os';
 import { defaultStoragePath, loadJson, createStateSaver } from './storage.js';
-import { DEFAULT_DISCOVERY_PORT, DEFAULT_HTTP_PORT, DEFAULT_PRESENCE_TTL_MS, DEFAULT_REPLAY_WINDOW_MS, MAPPING_TTL_MS, ensureClient, normalizeState, publicDelivery, publicDiscovery, PROTOCOL_VERSION } from './model.js';
+import { DEFAULT_DISCOVERY_PORT, DEFAULT_HTTP_PORT, DEFAULT_PRESENCE_TTL_MS, DEFAULT_REPLAY_WINDOW_MS, MAPPING_TTL_MS, defaultDelivery, ensureClient, normalizeState, notificationSounds, publicDelivery, publicDiscovery, PROTOCOL_VERSION } from './model.js';
 import { getLanAddresses, sameAddresses, startUdpDiscovery } from './network.js';
-import { sendPush } from './push.js';
+import { isDingTalkEndpoint, sendPush, validateWebhookTemplate } from './push.js';
 import { createRoundTracker } from './rounds.js';
 import { acceptKey, WebSocketPeer } from './websocket.js';
 
 const PREFIX = '/_dsh-bridge';
 const browserClientId = /^browser-[a-f0-9]{32}$/;
 const validClientId = (value) => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
+// The sidecar may rewrite remoteAddress to loopback for paired devices. Trust only its server-side mark.
+const localOperator = Symbol.for('dsh-remote-mobile.local-operator');
 
 function browserName(clientId, agent = '') {
   const device = /iPhone|iPad|iPod/i.test(agent) ? 'iOS'
@@ -100,10 +102,11 @@ export function apply(ctx, config = {}) {
     };
   }
 
-  function stateView(clientId) {
+  function stateView(clientId, canManageClients) {
     return {
       protocolVersion: PROTOCOL_VERSION,
       host: discovery(),
+      canManageClients,
       client: clientId && Object.hasOwn(state.clients, clientId) ? publicClient(state.clients[clientId]) : null,
       clients: Object.values(state.clients).map(publicClient),
     };
@@ -160,6 +163,10 @@ export function apply(ctx, config = {}) {
     return true;
   }
 
+  function nativeNotice(client, event, scene = event.type === 'needs-attention' ? 'attention' : event.result && event.result !== 'completed' ? 'error' : 'completed') {
+    return { ...event, sound: notificationSounds(client.delivery?.sounds)[scene] };
+  }
+
   async function route(clientId, event) {
     const client = state.clients[clientId];
     if (!client) return { delivered: false, reason: 'unknown-client' };
@@ -173,25 +180,29 @@ export function apply(ctx, config = {}) {
     if (mode === 'ws' || mode === 'fallback' && wsOnline) {
       rememberEvent(clientId, event, 'ws');
       save();
-      if (sendToPeer(clientId, event)) return { delivered: true, channel: 'ws' };
+      if (sendToPeer(clientId, nativeNotice(client, event))) return { delivered: true, channel: 'ws' };
       return { delivered: false, reason: 'ws-disconnected' };
     }
     if (mode === 'push' || mode === 'fallback') {
       rememberEvent(clientId, event, 'push');
+      const delivery = client.delivery;
+      let lastDelivery;
       try {
-        const result = await sendPush(client.delivery, event);
+        const result = await sendPush(delivery, event);
         forgetEvent(clientId, event.eventId, 'push');
-        client.lastDelivery = { ok: true, channel: 'push', provider: result.provider, at: new Date().toISOString() };
+        lastDelivery = { ok: true, channel: 'push', provider: result.provider, at: new Date().toISOString() };
       } catch (error) {
-        client.lastDelivery = { ok: false, channel: 'push', error: safeError(error), at: new Date().toISOString() };
+        lastDelivery = { ok: false, channel: 'push', error: safeError(error), at: new Date().toISOString() };
       }
+      if (client.delivery === delivery) client.lastDelivery = lastDelivery;
       save();
-      return { delivered: client.lastDelivery.ok, channel: 'push' };
+      return { delivered: lastDelivery.ok, channel: 'push' };
     }
     return { delivered: false, reason: 'no-delivery-route' };
   }
 
-  const tracker = createRoundTracker({ state, save, getHostName: () => state.hostName, route });
+  const tracker = createRoundTracker({ state, save, getHostName: () => state.hostName,
+    getSessionTitle: (session) => ctx.get?.('sessionTitle')?.get(session)?.title, route });
 
   function onHello(peer, message) {
     if (message.protocolVersion !== PROTOCOL_VERSION || !validClientId(message.clientId)) return peer.close();
@@ -211,7 +222,7 @@ export function apply(ctx, config = {}) {
     peer.clientId = client.clientId;
     peer.send({ type: 'welcome', ...discovery(), hostTime: new Date().toISOString(), clientName: client.clientName });
     for (const pending of Object.values(state.pendingEvents[client.clientId] || {})) {
-      if ((pending.channel || 'ws') === 'ws' && Date.now() - pending.createdAt <= Math.min(replayWindowMs, MAPPING_TTL_MS)) peer.send(pending.event);
+      if ((pending.channel || 'ws') === 'ws' && Date.now() - pending.createdAt <= Math.min(replayWindowMs, MAPPING_TTL_MS)) peer.send(nativeNotice(client, pending.event));
     }
   }
 
@@ -223,7 +234,7 @@ export function apply(ctx, config = {}) {
       if (!peer.clientId) return peer.close();
       touchClient(peer.clientId, message.type === 'presence' ? message : null);
       if (message.type === 'testNotification' && validClientId(message.requestId) && peers.get(peer.clientId) === peer) {
-        peer.send({ type: 'test-notification', hostId: state.hostId, requestId: message.requestId });
+        peer.send(nativeNotice(state.clients[peer.clientId], { type: 'test-notification', hostId: state.hostId, requestId: message.requestId }, 'attention'));
       } else if (message.type === 'ack') {
         acknowledge(peer.clientId, message.eventId);
       } else if (message.type === 'setClientName' && typeof message.clientName === 'string' && message.clientName.trim()) {
@@ -246,20 +257,35 @@ export function apply(ctx, config = {}) {
   }
 
   function updateDelivery(clientId, input) {
-    const client = ensureClient(state, clientId);
+    if (!validClientId(clientId) || !input || typeof input !== 'object' || Array.isArray(input)) throw new Error('invalid notification settings');
+    const client = state.clients[clientId];
+    if (!client) throw new Error('当前设备尚未登记');
     const mode = ['ws', 'push', 'fallback'].includes(input.mode) ? input.mode : 'ws';
-    const provider = ['bark', 'webhook'].includes(input.provider) ? input.provider : 'webhook';
-    client.delivery = {
-      ...client.delivery,
+    const provider = ['bark', 'webhook', 'dingtalk'].includes(input.provider) ? input.provider : client.delivery?.provider || 'bark';
+    const previous = client.delivery?.provider === provider ? client.delivery : defaultDelivery();
+    const delivery = {
+      ...previous,
       mode,
       provider,
-      endpoint: typeof input.endpoint === 'string' ? input.endpoint.slice(0, 2048) : client.delivery.endpoint,
-      token: typeof input.token === 'string' && input.token ? input.token.slice(0, 4096) : client.delivery.token,
-      chatId: typeof input.chatId === 'string' ? input.chatId.slice(0, 256) : client.delivery.chatId,
-      headers: sanitizeHeaders(input.headers || client.delivery.headers),
-      bodyTemplate: typeof input.bodyTemplate === 'string' ? input.bodyTemplate.slice(0, 16_384) : client.delivery.bodyTemplate,
+      endpoint: typeof input.endpoint === 'string' ? input.endpoint.trim() : previous.endpoint || '',
+      token: typeof input.token === 'string' ? input.token.trim() : previous.token || '',
+      chatId: typeof input.chatId === 'string' ? input.chatId.slice(0, 256) : previous.chatId,
+      headers: sanitizeHeaders(input.headers || previous.headers),
+      bodyTemplate: typeof input.bodyTemplate === 'string' ? input.bodyTemplate : previous.bodyTemplate || '',
+      sounds: notificationSounds(input.sounds, notificationSounds(client.delivery?.sounds)),
     };
-    save();
+    if (delivery.endpoint.length > 2048 || delivery.token.length > 4096 || delivery.bodyTemplate.length > 16_384) throw new Error('通知设置超过长度限制');
+    if (delivery.endpoint) {
+      const endpoint = URL.parse(delivery.endpoint);
+      if (!endpoint || !['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) throw new Error('请填写有效的 HTTP(S) 推送地址');
+    }
+    if (mode !== 'ws' && provider === 'dingtalk' && !isDingTalkEndpoint(delivery.endpoint)) throw new Error('请填写钉钉群机器人的 HTTPS Webhook 地址');
+    if (mode !== 'ws' && provider === 'webhook' && !delivery.endpoint) throw new Error('请填写 Webhook 地址');
+    if (mode !== 'ws' && provider === 'bark' && !delivery.token) throw new Error('请填写 Bark 密钥');
+    if (provider === 'webhook' && input.bodyTemplate !== undefined) validateWebhookTemplate(delivery.bodyTemplate);
+    const old = client.delivery;
+    client.delivery = delivery;
+    try { save(true); } catch (error) { client.delivery = old; throw error; }
     sendToPeer(clientId, { type: 'delivery-updated', clientId, delivery: publicDelivery(client.delivery) });
     return client;
   }
@@ -273,7 +299,23 @@ export function apply(ctx, config = {}) {
       cleaned = pruneExpired();
       if (request.method === 'GET' && (suffix === '/discover' || suffix === '/discovery')) return json(response, 200, discovery());
       if (request.method === 'GET' && suffix === '/health') return json(response, 200, { ok: true, ...discovery() });
-      if (request.method === 'GET' && suffix === '/state') return json(response, 200, stateView(url.searchParams.get('clientId')));
+      if (request.method === 'GET' && suffix === '/state') return json(response, 200, stateView(url.searchParams.get('clientId'), request[localOperator] === true));
+      const reset = suffix.match(/^\/clients\/([a-zA-Z0-9_-]{1,128})\/delivery\/reset$/);
+      if (request.method === 'POST' && reset) {
+        const origin = typeof request.headers.origin === 'string' && URL.parse(request.headers.origin);
+        if (request[localOperator] !== true || !origin || !['http:', 'https:'].includes(origin.protocol) || origin.host !== request.headers.host) {
+          return json(response, 403, { ok: false, error: '请在主机本机的 DSH 页面重置设备配置' });
+        }
+        const client = state.clients[reset[1]];
+        if (!client) return json(response, 404, { ok: false, error: '未找到该设备' });
+        const oldDelivery = client.delivery;
+        const oldResult = client.lastDelivery;
+        client.delivery = defaultDelivery();
+        client.lastDelivery = null;
+        try { save(true); } catch (error) { client.delivery = oldDelivery; client.lastDelivery = oldResult; throw error; }
+        sendToPeer(client.clientId, { type: 'delivery-updated', clientId: client.clientId, delivery: publicDelivery(client.delivery) });
+        return json(response, 200, { ok: true, client: publicClient(client) });
+      }
       const body = await readBody(request);
       if (request.method !== 'POST') return text(response, 405, 'method not allowed');
       if (suffix === '/claim') {
@@ -320,15 +362,20 @@ export function apply(ctx, config = {}) {
         if (body.channel === 'ws') {
           // Use the ordinary native notification event, without a session or replay ID.
           const event = { type: 'needs-attention', hostId: state.hostId, test: true, sessionTitle: 'DSH 测试通知', summary: '已收到 Host 的应用内测试通知。' };
-          if (client.platform === 'browser' || !sendToPeer(client.clientId, event)) {
+          const scene = body.scene ?? 'attention';
+          if (!['completed', 'attention', 'error'].includes(scene)) throw new Error('invalid notification sound scene');
+          if (client.platform === 'browser' || !sendToPeer(client.clientId, nativeNotice(client, event, scene))) {
             return json(response, 409, { ok: false, error: '应用内通知未连接。请从 DSH Client 重新打开此主机。' });
           }
           return json(response, 200, { ok: true, channel: 'ws' });
         }
         if (body.channel !== undefined && body.channel !== 'push') throw new Error('invalid notification channel');
         const event = { protocolVersion: PROTOCOL_VERSION, type: 'needs-attention', eventId: `test:${Date.now()}`, hostId: state.hostId, hostName: state.hostName, sessionId: body.sessionId || 'test', roundId: 'test', sessionTitle: 'DSH 测试通知', time: new Date().toISOString() };
-        const result = await sendPush(client.delivery, event);
-        client.lastDelivery = { ok: true, channel: 'push', provider: result.provider, at: new Date().toISOString() }; save();
+        const delivery = client.delivery;
+        const result = await sendPush(delivery, event);
+        if (client.delivery === delivery) {
+          client.lastDelivery = { ok: true, channel: 'push', provider: result.provider, at: new Date().toISOString() }; save();
+        }
         return json(response, 200, { ok: true, provider: result.provider });
       }
       return text(response, 404, 'not found');

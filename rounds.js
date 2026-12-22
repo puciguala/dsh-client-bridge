@@ -16,14 +16,20 @@ function getOrigin(agent) {
   return agent?.session?.header?.origin || agent?.session?.header?.source || null;
 }
 
-function titleOf(session) {
-  return session?.header?.title || session?.title || session?.summary?.title || 'DSH 会话';
+function summaryOf(type, { result, interactionType }) {
+  if (type === 'needs-attention') {
+    return interactionType === 'approval' ? '等待你批准操作。' : '等待你回答问题。';
+  }
+  return ({ completed: '本轮已完成，打开会话查看结果。', error: '本轮因错误中断，打开会话查看详情。',
+    'max-tokens': '本轮达到输出上限，打开会话继续。', blocked: '本轮无法继续，打开会话查看原因。',
+    interrupted: '本轮已中断，打开会话查看详情。' })[result] || '本轮已结束，打开会话查看详情。';
 }
 
-export function createRoundTracker({ state, save, now = () => Date.now(), getHostName, route }) {
+export function createRoundTracker({ state, save, now = () => Date.now(), getHostName, getSessionTitle, route }) {
   const scheduled = new Map();
   const seenInteractions = new Map();
   const isCurrent = (round, at = now()) => Date.parse(round.startedAt) > at - MAPPING_TTL_MS;
+  const titleOf = (session) => session && (getSessionTitle?.(session) || session.header?.title || session.title || session.summary?.title);
 
   function discardRound(sessionId, round) {
     clearTimeout(scheduled.get(sessionId)?.timer);
@@ -112,7 +118,7 @@ export function createRoundTracker({ state, save, now = () => Date.now(), getHos
       lastInputAt: now(),
       pendingInputs: 1,
       status: 'running',
-      sessionTitle: titleOf(agent?.session),
+      sessionTitle: titleOf(agent?.session) || 'DSH 会话',
       requestIds: requestId ? [requestId] : [],
       firstRequestId: requestId,
       ownerPending: !claimRecord && Boolean(requestId),
@@ -132,7 +138,7 @@ function interactionId(request) {
     if (!round || !round.ownerClientId) return;
     const id = interactionId(request);
     if (!id) return;
-    const event = buildEvent(round, 'needs-attention', { interactionId: id, interactionType });
+    const event = buildEvent(round, 'needs-attention', { interactionId: id, interactionType, sessionTitle: titleOf(agent?.session) || round.sessionTitle });
     const legacy = state.interactions[`${interactionType}:${id}`];
     if (legacy?.roundId === round.roundId || state.pendingEvents[round.ownerClientId]?.[event.eventId]) return;
     let seen = seenInteractions.get(round.roundId);
@@ -152,6 +158,7 @@ function interactionId(request) {
       sessionId: round.sessionId,
       roundId: round.roundId,
       sessionTitle: round.sessionTitle,
+      summary: summaryOf(type, extra),
       time: new Date(now()).toISOString(),
       ...extra,
     };
@@ -161,6 +168,8 @@ function interactionId(request) {
     const sessionId = getSessionId(agent);
     const round = sessionId && activeRound(sessionId);
     if (!round || round.status !== 'running') return;
+    if (result === 'completed') result = scheduled.get(sessionId)?.result || result;
+    round.sessionTitle = titleOf(agent?.session) || round.sessionTitle;
     round.status = result;
     round.finishedAt = new Date(now()).toISOString();
     discardRound(sessionId, round);

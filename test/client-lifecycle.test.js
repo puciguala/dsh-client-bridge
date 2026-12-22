@@ -100,7 +100,7 @@ assert.equal(tauri.requests[0].body.clientId, 'tauri-1');
 const nativeTests = tauri.buttons({ mode: 'ws' });
 assert.equal(nativeTests['测试应用内通知'].disabled, false);
 await nativeTests['测试应用内通知'].onClick();
-assert.deepEqual(tauri.requests.at(-1), { path: '/_dsh-bridge/test-notification', body: { clientId: 'tauri-1', channel: 'ws' } });
+assert.deepEqual(tauri.requests.at(-1), { path: '/_dsh-bridge/test-notification', body: { clientId: 'tauri-1', channel: 'ws', scene: 'attention' } });
 tauri.stop();
 for (const origin of [http, 'http://100.98.236.52:3081']) {
   // DSH authentication redirects to / without preserving the original URL parameters.

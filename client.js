@@ -4,6 +4,8 @@ window.__ModuleLoader__.load({
     const React = require('react');
     const h = React.createElement;
     const PREFIX = '/_dsh-bridge';
+    const SOUND_DEFAULTS = { completed: false, attention: true, error: true };
+    const WEBHOOK_EXAMPLE = '{"title":"{{title}}","message":"{{sessionTitle}}：{{summary}}"}';
 
     function params() {
       const query = new URLSearchParams(window.location.search);
@@ -164,6 +166,8 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = React.useState({});
       const [busy, setBusy] = React.useState('');
       const [notice, setNotice] = React.useState(null);
+      const [testScene, setTestScene] = React.useState('attention');
+      const [resetId, setResetId] = React.useState('');
       const clientView = config.mode === 'client';
       const own = state?.client;
       const saved = own?.delivery || {};
@@ -198,20 +202,24 @@ window.__ModuleLoader__.load({
         if (endpoint) {
           try { const url = new URL(endpoint); validEndpoint = /^https?:$/.test(url.protocol) && !url.username && !url.password; } catch {}
         }
-        if (external && (endpoint && !validEndpoint || provider === 'webhook' && !endpoint && !(sameProvider && saved.endpointLabel) || provider === 'bark' && !token && !(sameProvider && saved.hasToken))) {
+        if (external && (endpoint && !validEndpoint || provider !== 'bark' && !endpoint && !(sameProvider && saved.endpointLabel) || provider === 'bark' && !token && !(sameProvider && saved.hasToken))) {
           setNotice({ key: 'delivery', message: t('invalidDelivery'), error: true });
           return;
         }
-        const delivery = { mode, provider: external ? provider : saved.provider || provider };
+        const delivery = { mode, provider: external ? provider : saved.provider || provider, sounds: draft.sounds };
         if (external && endpoint) delivery.endpoint = endpoint;
-        else if (external && !sameProvider && provider === 'bark') delivery.endpoint = '';
-        if (external && token && provider === 'bark') delivery.token = token;
+        if (external && token && provider !== 'webhook') delivery.token = token;
+        if (external && provider === 'dingtalk' && draft.clearSecret) delivery.token = '';
         if (external && provider === 'webhook' && draft.bodyTemplate !== undefined) delivery.bodyTemplate = draft.bodyTemplate;
         action('delivery', '/delivery', { clientId: config.clientId, delivery }, t('deliverySaved'), (value) => {
           setState((current) => ({ ...current, client: { ...current.client, delivery: value.delivery } }));
           setDraft({});
         });
       };
+      const resetDelivery = (clientId) => action('reset', `/clients/${encodeURIComponent(clientId)}/delivery/reset`, {}, t('resetDone'), (value) => {
+        setState((current) => ({ ...current, clients: current.clients.map((item) => item.clientId === clientId ? value.client : item) }));
+        setResetId('');
+      });
       const feedback = (key) => notice && (key === 'delivery' ? notice.key !== 'name' : notice.key === key) && h('p', { role: notice.error ? 'alert' : 'status', className: notice.error ? 'dsh-bridge-error' : 'dsh-bridge-ok' }, notice.message);
       const nameCard = card(t(clientView ? 'currentClient' : 'hostInfo'),
         line([muted(clientView ? t('clientId') : t('hostId')), identifier(clientView ? config.clientId : state?.host?.hostId)]),
@@ -230,29 +238,51 @@ window.__ModuleLoader__.load({
             h('fieldset', { disabled: !!busy, style: { display: 'grid', gap: 10, minWidth: 0, margin: 0, padding: 0, border: 0 }, 'aria-label': t('notifications') },
             field(t('deliveryMode'), select(mode, change('mode'), modes)),
             external && h(React.Fragment, null,
-              field(t('provider'), select(provider, change('provider'), [['bark', 'Bark'], ['webhook', 'Webhook']])),
-              field(t('endpoint'), input(draft.endpoint || '', change('endpoint'), { type: 'url', placeholder: provider === saved.provider && saved.endpointLabel || 'https://…', autoComplete: 'off' })),
-              provider === 'bark' ? field(t('token'), input(draft.token || '', change('token'), { type: 'password', placeholder: provider === saved.provider && saved.hasToken ? t('configured') : undefined, autoComplete: 'new-password' })) : field(t('template'), h('textarea', { rows: 3, value: draft.bodyTemplate ?? saved.bodyTemplate ?? '', onChange: (event) => change('bodyTemplate')(event.target.value) })),
+              field(t('provider'), select(provider, (value) => { setDraft(({ sounds, mode }) => ({ mode, sounds, provider: value })); setNotice(null); }, [['bark', 'Bark'], ['dingtalk', t('dingtalk')], ['webhook', 'Webhook']])),
+              field(t('endpoint'), input(draft.endpoint || '', change('endpoint'), { type: 'url', maxLength: 2048, placeholder: provider === saved.provider && saved.endpointLabel || 'https://…', autoComplete: 'off' })),
+              provider !== 'webhook' && field(t(provider === 'bark' ? 'token' : 'dingtalkSecret'), input(draft.token || '', change('token'), { type: 'password', maxLength: 4096, disabled: !!draft.clearSecret, placeholder: provider === saved.provider && saved.hasToken ? t('configured') : undefined, autoComplete: 'new-password' })),
+              provider === 'dingtalk' && muted(t('dingtalkHelp')),
+              provider === 'dingtalk' && provider === saved.provider && saved.hasToken && h('label', null, h('input', { type: 'checkbox', checked: !!draft.clearSecret, onChange: (event) => change('clearSecret')(event.target.checked) }), ' ', t('clearSecret')),
+              provider === 'webhook' && h(React.Fragment, null,
+                field(t('template'), h('textarea', { rows: 3, maxLength: 16384, placeholder: WEBHOOK_EXAMPLE, value: draft.bodyTemplate ?? (provider === saved.provider ? saved.bodyTemplate : '') ?? '', onChange: (event) => change('bodyTemplate')(event.target.value) })),
+                muted(t('templateHelp')), h('code', null, WEBHOOK_EXAMPLE),
+                button(t('templateExample'), () => change('bodyTemplate')(WEBHOOK_EXAMPLE), !!busy)),
               muted(t('keepCredentials')))),
+            !config.browser && mode !== 'push' && h('fieldset', { disabled: !!busy },
+              h('legend', null, t('systemSound')), muted(t('soundHelp')),
+              ...Object.entries(SOUND_DEFAULTS).map(([scene, defaultSound]) => field(t(scene), select((draft.sounds?.[scene] ?? saved.sounds?.[scene] ?? defaultSound) ? 'on' : 'off', (value) => {
+                setDraft((current) => ({ ...current, sounds: { ...current.sounds, [scene]: value === 'on' } }));
+                setNotice(null);
+              }, [['off', t('silent')], ['on', t('systemDefault')]]))),
+              field(t('testScene'), select(testScene, setTestScene, Object.keys(SOUND_DEFAULTS).map((scene) => [scene, t(scene)])))),
             line([
               button(busy === 'delivery' ? t('saving') : t('saveDelivery'), saveDelivery, !!busy || !Object.keys(draft).length, true),
-              !config.browser && button(busy === 'test-ws' ? t('sending') : t('testWs'), () => action('test-ws', '/test-notification', { clientId: config.clientId, channel: 'ws' }, t('sentWs')), !!busy),
-              external && button(busy === 'test' ? t('sending') : t('test'), () => action('test', '/test-notification', { clientId: config.clientId }, t('sent')), !!busy || Object.keys(draft).length > 0 || !saved.endpointLabel && !saved.hasToken),
+              !config.browser && button(busy === 'test-ws' ? t('sending') : t('testWs'), () => action('test-ws', '/test-notification', { clientId: config.clientId, channel: 'ws', scene: testScene }, t('sentWs')), !!busy || !!draft.sounds),
+              external && button(busy === 'test' ? t('sending') : t('test'), () => action('test', '/test-notification', { clientId: config.clientId }, t('sent')), !!busy || Object.keys(draft).length > 0 || (saved.provider === 'bark' ? !saved.hasToken : !saved.endpointLabel)),
             ]),
             external && muted(t('testHelp')),
             feedback('delivery'),
           ),
         ) : h(React.Fragment, null, nameCard, card(t('clients'),
-          state.clients?.length ? h('ul', { className: 'dsh-bridge-list' }, state.clients.map((client) => h('li', { key: client.clientId },
-            line([h('strong', null, client.clientName), identifier(client.clientId)], 'dsh-bridge-title'),
-            muted([client.platform === 'browser' ? t('browser') : client.platform, modeLabel(client.delivery?.mode, client.platform === 'browser'), client.lastSeen ? new Date(client.lastSeen).toLocaleString() : t('neverSeen')].join(' · ')),
-          ))) : muted(t('emptyClients')),
+           state.clients?.length ? h('ul', { className: 'dsh-bridge-list' }, state.clients.map((client) => h('li', { key: client.clientId },
+             line([h('strong', null, client.clientName), identifier(client.clientId)], 'dsh-bridge-title'),
+             muted([client.platform === 'browser' ? t('browser') : client.platform, modeLabel(client.delivery?.mode, client.platform === 'browser'), client.lastSeen ? new Date(client.lastSeen).toLocaleString() : t('neverSeen')].join(' · ')),
+             state.canManageClients && (resetId === client.clientId
+               ? line([muted(t('resetConfirm')), button(t('confirmReset'), () => resetDelivery(client.clientId), !!busy), button(t('cancel'), () => setResetId(''), !!busy)], 'dsh-bridge-actions')
+               : button(t('resetDelivery'), () => { setResetId(client.clientId); setNotice(null); }, !!busy)),
+           ))) : muted(t('emptyClients')),
+           !state.canManageClients && muted(t('localAdminOnly')),
+           feedback('reset'),
         ))),
       );
     }
 
     const translations = {
       en: {
+        systemSound: 'System notification sounds', silent: 'Silent', systemDefault: 'System default sound', completed: 'Completed', attention: 'Awaiting your input', error: 'Error or interruption', testScene: 'Test scenario', soundHelp: 'Settings apply to this device on this Host. To test changes, save first. Your OS notification settings still apply.',
+        dingtalk: 'DingTalk robot', dingtalkSecret: 'Signing secret (optional)', clearSecret: 'Remove saved signing secret', dingtalkHelp: 'Paste the full robot Webhook URL. Fill in the signing secret only if the robot requires signing. Keyword security can use DSH.',
+        templateHelp: 'Leave blank to send the full event as JSON. Write a JSON object or array. Supported placeholders: {{title}}, {{summary}}, {{sessionTitle}}, {{hostName}}; use {{event}} without quotes to insert the complete event object.', templateExample: 'Use this example',
+        resetDelivery: 'Reset notification settings', resetConfirm: 'Clear this device’s saved endpoints, credentials and sound preferences? Device identity and connection are kept.', confirmReset: 'Confirm reset', cancel: 'Cancel', resetDone: 'Device notification settings reset.', localAdminOnly: 'Reset requires local operator access from the Host’s DSH page.',
         title: 'Bridge management', host: 'Host', browser: 'Browser client', tauri: 'Tauri client',
         hostHelp: 'Manage this host and review clients that have connected.',
         browserHelp: 'This browser supports external push only. Its identity is saved for this address and browser profile.',
@@ -271,6 +301,10 @@ window.__ModuleLoader__.load({
         invalidDelivery: 'Enter a valid HTTP(S) endpoint for Webhook or a key for Bark.', test: 'Test external push', testWs: 'Test in-app notification', sending: 'Sending…', sent: 'Test push sent.', sentWs: 'Sent to the connected app. Check your system notifications.', testHelp: 'Save your changes before testing external push.',
       },
       zh: {
+        systemSound: '系统通知声音', silent: '静音', systemDefault: '系统默认提示音', completed: '本轮完成', attention: '等待你处理', error: '出错或中断', testScene: '测试场景', soundHelp: '只影响本设备在此主机上的系统通知。修改后请先保存再测试；是否播放仍受系统设置控制。',
+        dingtalk: '钉钉群机器人', dingtalkSecret: '加签密钥（可选）', clearSecret: '移除已保存的加签密钥', dingtalkHelp: '粘贴机器人的完整 Webhook 地址；仅在机器人开启「加签」时填写密钥。若使用自定义关键词，可设置为 DSH。',
+        templateHelp: '留空发送完整事件 JSON。可填写 JSON 对象或数组，支持 {{title}}、{{summary}}、{{sessionTitle}}、{{hostName}}；不加引号的 {{event}} 会插入完整事件对象。', templateExample: '使用此示例',
+        resetDelivery: '重置通知配置', resetConfirm: '清除此设备已保存的地址、凭据及声音偏好？设备身份和连接会保留。', confirmReset: '确认重置', cancel: '取消', resetDone: '该设备的通知配置已重置。', localAdminOnly: '需要在主机本机打开 DSH，并具有本机管理权限，才能重置设备配置。',
         title: '桥接管理', host: '主机', browser: '浏览器客户端', tauri: 'Tauri 客户端',
         hostHelp: '管理当前主机，并查看已连接过的客户端。',
         browserHelp: '浏览器仅支持外部推送。设备身份保存在此访问地址和浏览器配置中。',

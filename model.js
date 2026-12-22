@@ -51,10 +51,18 @@ export function ensureClient(state, clientId, patch = {}) {
     clientName: patch.clientName || `设备-${clientId.slice(0, 6)}`,
     platform: patch.platform || 'unknown',
     appVersion: patch.appVersion || 'unknown',
-    delivery: { mode: 'ws', provider: 'bark', endpoint: '', token: '', chatId: '', headers: {}, bodyTemplate: '' },
+    delivery: defaultDelivery(),
     lastDelivery: null,
   };
   return state.clients[clientId] = Object.assign(current, patch, { clientId });
+}
+
+export function defaultDelivery() {
+  return { mode: 'ws', provider: 'bark', endpoint: '', token: '', chatId: '', headers: {}, bodyTemplate: '', sounds: notificationSounds() };
+}
+
+export function notificationSounds(input, previous = { completed: false, attention: true, error: true }) {
+  return Object.fromEntries(['completed', 'attention', 'error'].map((scene) => [scene, typeof input?.[scene] === 'boolean' ? input[scene] : previous[scene]]));
 }
 
 export function publicDelivery(delivery = {}) {
@@ -71,6 +79,7 @@ export function publicDelivery(delivery = {}) {
     hasToken: Boolean(delivery.token),
     hasHeaders: Object.keys(delivery.headers || {}).length > 0,
     bodyTemplate: delivery.bodyTemplate || '',
+    sounds: notificationSounds(delivery.sounds),
   };
 }
 
