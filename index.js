@@ -10,6 +10,8 @@ const PREFIX = '/_dsh-bridge';
 const browserClientId = /^browser-[a-f0-9]{32}$/;
 const validClientId = (value) => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 
+export const inject = ['webServer'];
+
 async function readBody(request, maxBytes = 256 * 1024) {
   const chunks = [];
   let size = 0;
@@ -356,39 +358,33 @@ export function apply(ctx, config = {}) {
     return next();
   }
 
-  const udpStop = startUdpDiscovery({ port: discoveryPort, getResponse: (request) => ({ type: 'discovered', nonce: request.nonce, ...discovery() }), onError: (error) => console.warn('[dsh-client-bridge] UDP discovery disabled', error?.message || error) });
-  const addressTimer = setInterval(() => {
-    const nextAddresses = getLanAddresses();
-    if (sameAddresses(nextAddresses, lastAddresses)) return;
-    lastAddresses = nextAddresses;
-    state.lastLanAddresses = nextAddresses;
-    save();
-    for (const peer of peers.values()) peer.send({ type: 'endpoints-updated', hostId: state.hostId, lanAddresses: nextAddresses });
-  }, 30_000);
-
-  let registeredWebServer = false;
-  try {
-    if (ctx.webServer?.register && ctx.webServer?.registerUpgrade) {
-      disposers.push(ctx.webServer.register({ kind: 'prefix', path: PREFIX, auth: 'required', handler: onRequest }));
-      disposers.push(ctx.webServer.registerUpgrade({ path: `${PREFIX}/ws`, auth: 'required', handler: onUpgrade }));
-      registeredWebServer = true;
+  ctx.effect(() => {
+    const unregister = ctx.webServer.register({ kind: 'prefix', path: PREFIX, auth: 'required', handler: onRequest });
+    try {
+      disposers.push(unregister, ctx.webServer.registerUpgrade({ path: `${PREFIX}/ws`, auth: 'required', handler: onUpgrade }));
+    } catch (error) {
+      unregister();
+      throw error;
     }
-  } catch (error) { console.warn('[dsh-client-bridge] WebServer route registration failed', error?.message || error); }
-  for (const [event, listener] of [['agent/inbox/inserted', inboxInserted], ['agent/status', statusChanged], ['agent/error', agentError], ['session/event', sessionEvent], ['approval/request', approvalRequest], ['user-questions/request', questionRequest]]) {
-    try { disposers.push(ctx.on(event, listener)); } catch (error) { console.warn(`[dsh-client-bridge] listener ${event} unavailable`, error?.message || error); }
-  }
-  if (!registeredWebServer) {
-    for (const [event, listener] of [['webserver/request', onRequest], ['webserver/upgrade', onUpgrade]]) {
+    for (const [event, listener] of [['agent/inbox/inserted', inboxInserted], ['agent/status', statusChanged], ['agent/error', agentError], ['session/event', sessionEvent], ['approval/request', approvalRequest], ['user-questions/request', questionRequest]]) {
       try { disposers.push(ctx.on(event, listener)); } catch (error) { console.warn(`[dsh-client-bridge] listener ${event} unavailable`, error?.message || error); }
     }
-  }
-
-  return () => {
-    tracker.dispose();
-    for (const dispose of disposers) { try { dispose?.(); } catch {} }
-    clearInterval(addressTimer);
-    udpStop();
-    for (const peer of peers.values()) peer.close();
-    peers.clear();
-  };
+    const udpStop = startUdpDiscovery({ port: discoveryPort, getResponse: (request) => ({ type: 'discovered', nonce: request.nonce, ...discovery() }), onError: (error) => console.warn('[dsh-client-bridge] UDP discovery disabled', error?.message || error) });
+    const addressTimer = setInterval(() => {
+      const nextAddresses = getLanAddresses();
+      if (sameAddresses(nextAddresses, lastAddresses)) return;
+      lastAddresses = nextAddresses;
+      state.lastLanAddresses = nextAddresses;
+      save();
+      for (const peer of peers.values()) peer.send({ type: 'endpoints-updated', hostId: state.hostId, lanAddresses: nextAddresses });
+    }, 30_000);
+    return () => {
+      tracker.dispose();
+      for (const dispose of disposers.splice(0)) { try { dispose?.(); } catch {} }
+      clearInterval(addressTimer);
+      udpStop();
+      for (const peer of peers.values()) peer.close();
+      peers.clear();
+    };
+  }, 'dsh-client-bridge');
 }

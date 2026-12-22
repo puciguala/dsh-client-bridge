@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 const storage = new Map();
-function start(url, localStorage = { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) }) {
+function start(url, localStorage = { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) }, uiWorkspace = null) {
   const registrations = [];
   const requests = [];
   const disposers = [];
@@ -27,6 +27,7 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
         },
       },
       effect: (effect) => disposers.push(effect()),
+      inject: uiWorkspace ? (names, callback) => { assert.equal(names.length, 1); assert.equal(names[0], 'uiWorkspace'); callback({ uiWorkspace }); } : undefined,
     }) },
     URLSearchParams, crypto: webcrypto, localStorage, location: new URL(url),
     fetch: async (path, init) => { requests.push({ path, body: JSON.parse(init.body) }); },
@@ -68,6 +69,30 @@ reloaded.stop();
 const tauri = start(`${http}/?dshClientId=tauri-1&dshClientMode=client`);
 assert.equal(tauri.requests[0].body.clientId, 'tauri-1');
 tauri.stop();
+const opened = [];
+const selection = {
+  value: 'restored-session',
+  getSnapshot() { return { sessionId: this.value }; },
+  listeners: new Set(),
+  subscribe(listener) { this.listeners.add(listener); return () => this.listeners.delete(listener); },
+  notify() { for (const listener of this.listeners) listener(); },
+};
+const workspace = {
+  selection,
+  openSession(id) {
+    opened.push(id);
+    if (opened.length > 1) selection.value = id;
+  },
+};
+const deepLink = start(`${http}/?dshClientId=tauri-1&dshClientMode=client&dshOpenSession=native-session`, undefined, workspace);
+assert.deepEqual(opened, ['native-session']);
+selection.value = 'restored-session';
+selection.notify();
+assert.deepEqual(opened, ['native-session', 'native-session']);
+deepLink.stop();
+const browserQuery = start(`${http}/?dshOpenSession=must-not-open`);
+assert.equal(opened.length, 2);
+browserQuery.stop();
 for (const host of ['http://127.0.0.1:3081', 'http://localhost:3081', 'http://[::1]:3081', `${http}/?dshClientMode=host`]) {
   const local = start(host);
   assert.equal(local.requests.length, 0);

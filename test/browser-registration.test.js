@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock } from 'node:test';
-import { apply } from '../index.js';
+import { apply, inject } from '../index.js';
 import { initialState, MAPPING_TTL_MS } from '../model.js';
 
 const temp = mkdtempSync(join(tmpdir(), 'dsh-bridge-test-'));
@@ -23,14 +23,17 @@ legacy.pendingEvents.existing = { old: { createdAt: tick - MAPPING_TTL_MS } };
 writeFileSync(storagePath, JSON.stringify(legacy));
 const disk = () => JSON.parse(readFileSync(storagePath, 'utf8'));
 const listeners = {};
+assert.ok(inject.includes('webServer'), 'the bridge must receive WebServer before registering the upgrade');
 let handle;
 let upgrade;
-const stop = apply({
+let stop;
+apply({
   webServer: {
     register({ auth, handler }) { assert.equal(auth, 'required'); handle = handler; return () => {}; },
     registerUpgrade({ auth, handler }) { assert.equal(auth, 'required'); upgrade = handler; return () => {}; },
   },
   on(event, callback) { listeners[event] = callback; return () => {}; },
+  effect(run) { stop = run(); },
 }, { storagePath, discoveryPort: '0' });
 
 try {

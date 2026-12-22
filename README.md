@@ -1,6 +1,6 @@
 # dsh-client-bridge
 
-DSH Host 插件仓库。它不修改 DSH 核心、`dsh-remote-mobile` 或其他插件，所有 HTTP/WS 能力都挂在 DSH 现有 Web 服务事件之后。
+DSH Host 插件仓库。它不修改 DSH 核心、`dsh-remote-mobile` 或其他插件；HTTP 和 WebSocket 路由注册在 DSH 的 WebServer 上，并沿用 DSH 的配对鉴权。
 
 ## 本地检查
 
@@ -8,6 +8,12 @@ DSH Host 插件仓库。它不修改 DSH 核心、`dsh-remote-mobile` 或其他�
 node --check index.js
 node --check client.js
 npm test
+```
+
+从 DSH Desktop 的终端运行下面的命令，可用当前安装的 WebServer 检查通知握手、配送和桥接卸载重载。测试只监听本机临时端口，不修改当前 Profile。
+
+```bash
+ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" --test test/webserver-runtime.test.js
 ```
 
 ## 安装

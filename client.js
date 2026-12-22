@@ -9,6 +9,7 @@ window.__ModuleLoader__.load({
       const query = new URLSearchParams(window.location.search);
       const mode = query.get('dshClientMode') || window.__DSH_CLIENT_MODE__;
       const injectedId = query.get('dshClientId') || window.__DSH_CLIENT_ID__ || '';
+      const nativeSessionId = query.get('dshClientMode') === 'client' && query.get('dshClientId') && query.get('dshOpenSession') || '';
       const { hostname, protocol } = window.location;
       const loopback = /^(?:localhost\.?|127(?:\.\d{1,3}){3}|\[::1\]|::1)$/i.test(hostname);
       const browser = !injectedId && mode !== 'host' && /^https?:$/.test(protocol) && !loopback;
@@ -31,7 +32,50 @@ window.__ModuleLoader__.load({
         mode: browser ? 'client' : mode || (clientId ? 'client' : 'host'),
         browser,
         insecure: browser && protocol === 'http:',
+        nativeSessionId,
       };
+    }
+
+    function installNativeSession(config, ctx) {
+      if (!config.nativeSessionId || typeof ctx.inject !== 'function') return () => {};
+      let disposed = false;
+      let stopWatching = () => {};
+      let stopInjection = () => {};
+      const stop = () => { disposed = true; stopWatching(); stopInjection(); };
+      try {
+        const injection = ctx.inject(['uiWorkspace'], (scope) => {
+          if (disposed) return;
+          const workspace = scope?.uiWorkspace || scope?.get?.('uiWorkspace');
+          if (!workspace || typeof workspace.openSession !== 'function') return;
+          const expected = String(config.nativeSessionId);
+          const current = () => {
+            try {
+              const snapshot = workspace.selection?.getSnapshot?.();
+              if (snapshot && typeof snapshot === 'object' && snapshot.sessionId != null) return String(snapshot.sessionId);
+              if (snapshot != null && typeof snapshot !== 'object') return String(snapshot);
+            } catch {}
+            return null;
+          };
+          const open = () => { try { workspace.openSession(expected); } catch {} };
+          const check = () => current() === expected;
+          open();
+          const selection = workspace.selection;
+          if (check()) return;
+          if (typeof selection?.subscribe === 'function') {
+            const unsubscribe = selection.subscribe(() => { if (check()) stopWatching(); else open(); });
+            stopWatching = () => { try { unsubscribe?.(); } catch {} };
+          } else if (typeof setInterval === 'function') {
+            let attempts = 0;
+            const timer = setInterval(() => {
+              if (disposed || check() || ++attempts >= 40) { clearInterval(timer); stopWatching = () => {}; return; }
+              open();
+            }, 100);
+            stopWatching = () => clearInterval(timer);
+          }
+        });
+        if (typeof injection === 'function') stopInjection = injection;
+      } catch {}
+      return stop;
     }
 
     function activeSessionId() {
@@ -252,7 +296,7 @@ window.__ModuleLoader__.load({
         const cleanupClaim = config.clientId ? installPromptClaim(config) : () => {};
         const cleanupPresence = (() => {
           if (!config.clientId) return () => {};
-          const heartbeat = () => fetch(`${PREFIX}/presence`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clientId: config.clientId, foreground: document.visibilityState === 'visible' && (!config.browser || document.hasFocus()), visible: document.visibilityState === 'visible', activeSessionId: activeSessionId() }) }).catch(() => {});
+          const heartbeat = () => fetch(`${PREFIX}/presence`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clientId: config.clientId, foreground: document.visibilityState === 'visible' && document.hasFocus(), visible: document.visibilityState === 'visible', activeSessionId: activeSessionId() }) }).catch(() => {});
           heartbeat();
           const timer = setInterval(heartbeat, 5000);
           window.addEventListener('focus', heartbeat);
@@ -260,13 +304,14 @@ window.__ModuleLoader__.load({
           document.addEventListener('visibilitychange', heartbeat);
           return () => { clearInterval(timer); window.removeEventListener('focus', heartbeat); window.removeEventListener('blur', heartbeat); document.removeEventListener('visibilitychange', heartbeat); };
         })();
+        const cleanupNativeSession = installNativeSession(config, ctx);
         const id = 'dsh-client-bridge';
         const disposeLocale = ctx.locale.register(id, translations);
         const t = ctx.locale.bind(id);
         const disposeSettings = ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id, order: 999, label: () => t('title') }, () =>
           h(BridgePanel, { config, t }),
         ));
-        ctx.effect(() => () => { cleanupClaim(); cleanupPresence(); disposeSettings(); disposeLocale(); });
+        ctx.effect(() => () => { cleanupClaim(); cleanupPresence(); cleanupNativeSession(); disposeSettings(); disposeLocale(); });
       },
     };
   },
