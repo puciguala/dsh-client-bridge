@@ -14,11 +14,16 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
   const events = new EventTarget();
   let render;
   let hook;
-  let savedState;
+  const states = new Map();
   const React = {
     createElement: (type, props, ...children) => ({ type, props, children }),
-    useState: (initial) => [hook++ === 0 ? savedState : initial, () => {}],
+    useState(initial) {
+      const index = hook++;
+      const value = states.has(index) ? states.get(index) : initial;
+      return [value, (next) => states.set(index, typeof next === 'function' ? next(value) : next)];
+    },
     useEffect() {},
+    useId: () => 'fixture-description',
   };
   const scope = {
     __ModuleLoader__: { load: ({ factory }) => factory(() => React).apply({
@@ -39,7 +44,11 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
       inject: uiWorkspace ? (names, callback) => { assert.equal(names.length, 1); assert.equal(names[0], 'uiWorkspace'); callback({ uiWorkspace }); } : undefined,
     }) },
     URL, URLSearchParams, AbortSignal, crypto: webcrypto, localStorage, location: new URL(url), __DSH_SHELL__: native,
-    fetch: async (path, init) => { requests.push({ path, body: JSON.parse(init.body) }); return { ok: true, json: async () => ({ ok: true }) }; },
+    fetch: async (path, init) => {
+      const action = init.headers?.['x-dsh-bridge-action'];
+      requests.push({ path, body: JSON.parse(init.body), ...(action && { action }) });
+      return { ok: true, json: async () => ({ ok: true }) };
+    },
     document: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false }),
     addEventListener: events.addEventListener.bind(events),
     removeEventListener: events.removeEventListener.bind(events),
@@ -49,9 +58,10 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
   scope.window = scope;
   runInNewContext(source, scope);
   assert.deepEqual(registrations, native ? [] : ['settings.section']);
-  return { requests, timers, events, buttons(delivery) {
+  return { requests, timers, events, buttons(delivery, state) {
     hook = 0;
-    savedState = { host: { hostName: 'Host' }, client: { clientName: 'Client', delivery } };
+    if (state) states.set(0, state);
+    else if (delivery) states.set(0, { host: { hostName: 'Host' }, client: { clientName: 'Client', delivery } });
     const panel = render();
     function buttons(node) {
       if (Array.isArray(node)) return node.flatMap(buttons);
@@ -145,6 +155,17 @@ for (const host of ['http://127.0.0.1:3081', 'http://localhost:3081', 'http://[:
   assert.equal(local.requests.length, 0);
   local.stop();
 }
+const operator = start('dsh-app://app/');
+const registered = { host: { hostName: 'Host' }, clients: [{ clientId: 'remote', clientName: 'Remote' }] };
+assert.equal(operator.buttons(undefined, registered)['移除客户端'], undefined, 'a Host-shaped page without the mark cannot remove a client');
+operator.buttons(undefined, { ...registered, canManageClients: true })['移除客户端'].onClick();
+const confirmation = operator.buttons();
+assert.equal(confirmation['移除客户端']['aria-expanded'], true);
+assert.equal(confirmation['确认移除']['aria-describedby'], 'fixture-description');
+await confirmation['确认移除'].onClick();
+assert.deepEqual(operator.requests, [{ path: '/_dsh-bridge/clients/remote/remove', body: {}, action: 'remove-client' }]);
+assert.equal(operator.buttons()['移除客户端'], undefined);
+operator.stop();
 const blockedStorage = start(http, { getItem() { throw new Error('blocked'); } });
 assert.equal(blockedStorage.requests.length, 0);
 blockedStorage.stop();

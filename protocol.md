@@ -19,6 +19,10 @@ Host 返回：`welcome(...discover, hostTime, clientName)`。
 
 普通远程浏览器从站点存储读取或生成 `browser-` 加 32 位十六进制字符的 Client ID，使用需要 DSH 认证的 HTTP `POST /_dsh-bridge/presence` 登记和续约。浏览器默认名使用可识别的系统类型和 ID 短码（例如 `Mac 的 Browser aaaaaa`），不读取设备真名，手动名称优先。浏览器不建立通知 WebSocket；选择外部推送才会发送桥接通知。
 
+## Host operator
+
+`POST /_dsh-bridge/clients/:clientId/remove` 需要 DSH 认证与网关的进程内本机操作者标记。页面发送 `X-DSH-Bridge-Action: remove-client`，此路由不接受跨源预检。成功返回 `{ ok: true }`，立即持久化删除登记与待投递记录、清除活动与轮次归属，并关闭该设备的通知 WebSocket。后续正常握手或浏览器心跳可重新登记，不恢复旧配置或通知；已送达外部服务的推送无法撤回。
+
 ## Events
 
 - `round-finished`: `eventId = roundId + ":finished"`，`result` 为 `completed | error | max-tokens | blocked | interrupted`
@@ -31,4 +35,4 @@ Host 返回：`welcome(...discover, hostTime, clientName)`。
 
 轮次结束后移除其活跃归属；收到 WS 确认或外部推送成功后移除对应的待投递记录。失败的推送不会自动重试，未清理的轮次、交互和待投递记录满 24 小时后由下一次客户端交互清理，不开启定时清理。认领、迟到的认领和 WS 重放仍使用各自原有的较短有效期。
 
-Host 的后台状态每 5 秒最多写盘一次，没有定时补写。显式保存或重置通知设置会立即写盘。
+Host 的后台状态每 5 秒最多写盘一次，没有定时补写。显式保存通知设置或移除设备会立即写盘。

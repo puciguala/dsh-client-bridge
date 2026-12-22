@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mock } from 'node:test';
@@ -37,10 +37,11 @@ apply({
 }, { storagePath, discoveryPort: '0' });
 
 try {
-  async function request(path, body) {
+  async function request(path, body, operator = false) {
     const req = {
       url: `/_dsh-bridge${path}`, method: body ? 'POST' : 'GET',
-      headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
+      headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', ...(operator && { 'x-dsh-bridge-action': 'remove-client' }) },
+      [Symbol.for('dsh-remote-mobile.local-operator')]: operator,
       async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(JSON.stringify(body)); },
     };
     const res = { setHeader() {}, end(value) { this.body = JSON.parse(value); } };
@@ -141,7 +142,11 @@ try {
   assert.equal(disk().pendingEvents.shell, undefined);
 
   let pushOk = true;
-  const send = mock.method(globalThis, 'fetch', async () => ({ ok: pushOk, status: pushOk ? 200 : 503 }));
+  let holdPush = false;
+  let pendingPush;
+  const send = mock.method(globalThis, 'fetch', async (_, { signal }) => holdPush
+    ? new Promise((resolve) => { pendingPush = { resolve, signal }; })
+    : { ok: pushOk, status: pushOk ? 200 : 503 });
   const sentRound = await start('push-ok', clientId);
   tick += 5000;
   listeners['agent/status']({ status: 'idle', agent: sentRound });
@@ -167,6 +172,28 @@ try {
   await request('/presence', { clientId });
   assert.equal(disk().pendingEvents[clientId], undefined);
   assert.equal(disk().clients[clientId].clientName, 'LAN Chrome');
+
+  holdPush = true;
+  const inFlight = await start('push-in-flight', clientId);
+  tick += 5000;
+  listeners['agent/status']({ status: 'idle', agent: inFlight });
+  assert.ok(pendingPush);
+  const removal = `/clients/${clientId}/remove`;
+  const failedSave = mock.method(fs, 'renameSync', () => { throw new Error('fixture write failure'); });
+  assert.equal((await request(removal, {}, true)).status, 400);
+  failedSave.mock.restore();
+  assert.equal(pendingPush.signal.aborted, false);
+  assert.equal((await readClient()).clientName, 'LAN Chrome', 'failed writes must not remove the live registration');
+  assert.equal((await request(removal, {}, true)).status, 200);
+  assert.equal(pendingPush.signal.aborted, true);
+  assert.equal(disk().pendingEvents[clientId], undefined);
+  assert.equal(await readClient(), null);
+  await request('/presence', { clientId });
+  pendingPush.resolve({ ok: true, status: 200 });
+  await new Promise(setImmediate);
+  assert.equal((await readClient()).lastDelivery, null);
+  assert.equal(disk().pendingEvents[clientId], undefined);
+  assert.equal(disk().clients[clientId].clientName, defaultName);
   console.log('bridge registration, heartbeat, write throttle, delivery and lazy expiry test passed');
 } finally {
   stop();

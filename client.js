@@ -145,7 +145,7 @@ window.__ModuleLoader__.load({
       .dsh-bridge button[data-primary] { color:var(--dsw-alias-brand-primary); border-color:var(--dsw-alias-brand-primary); }
       .dsh-bridge-actions { align-items:end; }
       .dsh-bridge-status { padding:8px 10px; border-radius:7px; background:var(--dsw-alias-bg-layer-2); }
-      .dsh-bridge-error { color:var(--dsw-alias-state-error-primary); }
+      .dsh-bridge-error, .dsh-bridge button.dsh-bridge-error { color:var(--dsw-alias-state-error-primary); }
       .dsh-bridge-ok { color:var(--dsw-alias-state-success-primary); }
       .dsh-bridge-list { display:grid; gap:8px; margin:0; padding:0; list-style:none; }
       .dsh-bridge-list li { padding-top:8px; border-top:1px solid var(--dsw-alias-border-l1); }
@@ -156,9 +156,10 @@ window.__ModuleLoader__.load({
     const identifier = (id) => h('code', { title: id, className: 'dsh-bridge-id' }, id ? id.slice(-8) : '—');
     const status = (message, error = false) => h('p', { role: error ? 'alert' : 'status', className: `dsh-bridge-status ${error ? 'dsh-bridge-error' : ''}` }, message);
     const field = (label, control) => h('label', { className: 'dsh-bridge-field' }, label, control);
-    const button = (label, onClick, disabled, primary) => h('button', { type: 'button', onClick, disabled, 'data-primary': primary || undefined }, label);
+    const button = (label, onClick, disabled, primary, props) => h('button', { type: 'button', onClick, disabled, 'data-primary': primary || undefined, ...props }, label);
     const input = (value, onChange, props = {}) => h('input', { value, onChange: (event) => onChange(event.target.value), ...props });
     const select = (value, onChange, options) => h('select', { value, onChange: (event) => onChange(event.target.value) }, options.map(([key, label]) => h('option', { key, value: key }, label)));
+    const focus = (element) => element?.focus();
 
     function BridgePanel({ config, t }) {
       const { state, error, setState } = useBridgeState(config);
@@ -167,7 +168,8 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = React.useState('');
       const [notice, setNotice] = React.useState(null);
       const [testScene, setTestScene] = React.useState('attention');
-      const [resetId, setResetId] = React.useState('');
+      const [removeId, setRemoveId] = React.useState('');
+      const removeDescription = React.useId();
       const clientView = config.mode === 'client';
       const own = state?.client;
       const saved = own?.delivery || {};
@@ -182,7 +184,8 @@ window.__ModuleLoader__.load({
         setBusy(key);
         setNotice(null);
         try {
-          const response = await fetch(`${PREFIX}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
+          const headers = { 'content-type': 'application/json', ...(key === 'remove' && { 'x-dsh-bridge-action': 'remove-client' }) };
+          const response = await fetch(`${PREFIX}${path}`, { method: 'POST', mode: 'same-origin', headers, body: JSON.stringify(payload) });
           const value = await response.json();
           if (!response.ok || value.ok === false) throw new Error(value.error || `HTTP ${response.status}`);
           after?.(value);
@@ -216,11 +219,11 @@ window.__ModuleLoader__.load({
           setDraft({});
         });
       };
-      const resetDelivery = (clientId) => action('reset', `/clients/${encodeURIComponent(clientId)}/delivery/reset`, {}, t('resetDone'), (value) => {
-        setState((current) => ({ ...current, clients: current.clients.map((item) => item.clientId === clientId ? value.client : item) }));
-        setResetId('');
+      const removeClient = (clientId) => action('remove', `/clients/${encodeURIComponent(clientId)}/remove`, {}, t('removeDone'), () => {
+        setState((current) => ({ ...current, clients: current.clients.filter((item) => item.clientId !== clientId) }));
+        setRemoveId('');
       });
-      const feedback = (key) => notice && (key === 'delivery' ? notice.key !== 'name' : notice.key === key) && h('p', { role: notice.error ? 'alert' : 'status', className: notice.error ? 'dsh-bridge-error' : 'dsh-bridge-ok' }, notice.message);
+      const feedback = (key) => notice && (key === 'delivery' ? notice.key !== 'name' : notice.key === key) && h('p', { role: notice.error ? 'alert' : 'status', className: notice.error ? 'dsh-bridge-error' : 'dsh-bridge-ok', ...(key === 'remove' && { tabIndex: -1, ref: focus }) }, notice.message);
       const nameCard = card(t(clientView ? 'currentClient' : 'hostInfo'),
         line([muted(clientView ? t('clientId') : t('hostId')), identifier(clientView ? config.clientId : state?.host?.hostId)]),
         line([field(t(clientView ? 'clientName' : 'hostName'), input(name, (value) => { setName(value); setNotice(null); }, { maxLength: 128, disabled: !!busy })), button(busy === 'name' ? t('saving') : t('saveName'), saveName, !!busy || !name.trim() || name.trim() === (clientView ? own?.clientName : state?.host?.hostName), true)], 'dsh-bridge-actions'),
@@ -267,12 +270,17 @@ window.__ModuleLoader__.load({
            state.clients?.length ? h('ul', { className: 'dsh-bridge-list' }, state.clients.map((client) => h('li', { key: client.clientId },
              line([h('strong', null, client.clientName), identifier(client.clientId)], 'dsh-bridge-title'),
              muted([client.platform === 'browser' ? t('browser') : client.platform, modeLabel(client.delivery?.mode, client.platform === 'browser'), client.lastSeen ? new Date(client.lastSeen).toLocaleString() : t('neverSeen')].join(' · ')),
-             state.canManageClients && (resetId === client.clientId
-               ? line([muted(t('resetConfirm')), button(t('confirmReset'), () => resetDelivery(client.clientId), !!busy), button(t('cancel'), () => setResetId(''), !!busy)], 'dsh-bridge-actions')
-               : button(t('resetDelivery'), () => { setResetId(client.clientId); setNotice(null); }, !!busy)),
+             state.canManageClients && button(t('removeClient'), () => { setRemoveId(removeId === client.clientId ? '' : client.clientId); setNotice(null); }, !!busy, false, {
+               'aria-expanded': removeId === client.clientId, 'aria-label': `${t('removeClient')} · ${client.clientName}`,
+             }),
+             state.canManageClients && removeId === client.clientId && line([
+               h('p', { className: 'dsh-bridge-muted', id: removeDescription }, t('removeConfirm')),
+               button(t(busy === 'remove' ? 'removing' : 'confirmRemove'), () => removeClient(client.clientId), !!busy, false, { className: 'dsh-bridge-error', 'aria-describedby': removeDescription }),
+               button(t('cancel'), (event) => { event.currentTarget.closest('li')?.querySelector('button[aria-expanded]')?.focus(); setRemoveId(''); }, !!busy),
+             ], 'dsh-bridge-actions'),
            ))) : muted(t('emptyClients')),
            !state.canManageClients && muted(t('localAdminOnly')),
-           feedback('reset'),
+           feedback('remove'),
         ))),
       );
     }
@@ -282,7 +290,7 @@ window.__ModuleLoader__.load({
         systemSound: 'System notification sounds', silent: 'Silent', systemDefault: 'System default sound', completed: 'Completed', attention: 'Awaiting your input', error: 'Error or interruption', testScene: 'Test scenario', soundHelp: 'Settings apply to this device on this Host. To test changes, save first. Your OS notification settings still apply.',
         dingtalk: 'DingTalk robot', dingtalkSecret: 'Signing secret (optional)', clearSecret: 'Remove saved signing secret', dingtalkHelp: 'Paste the full robot Webhook URL. Fill in the signing secret only if the robot requires signing. Keyword security can use DSH.',
         templateHelp: 'Leave blank to send the full event as JSON. Write a JSON object or array. Supported placeholders: {{title}}, {{summary}}, {{sessionTitle}}, {{hostName}}; use {{event}} without quotes to insert the complete event object.', templateExample: 'Use this example',
-        resetDelivery: 'Reset notification settings', resetConfirm: 'Clear this device’s saved endpoints, credentials and sound preferences? Device identity and connection are kept.', confirmReset: 'Confirm reset', cancel: 'Cancel', resetDone: 'Device notification settings reset.', localAdminOnly: 'Reset requires local operator access from the Host’s DSH page.',
+        removeClient: 'Remove client', removeConfirm: 'Delete this client’s Host registration, notification settings, and pending notifications? This does not revoke access. If it stays active, it may register again with defaults.', confirmRemove: 'Confirm removal', removing: 'Removing…', cancel: 'Cancel', removeDone: 'Client registration removed. Active clients may register again automatically.', localAdminOnly: 'Removing clients requires local operator access from the Host’s DSH page.',
         title: 'Bridge management', host: 'Host', browser: 'Browser client', tauri: 'Tauri client',
         hostHelp: 'Manage this host and review clients that have connected.',
         browserHelp: 'This browser supports external push only. Its identity is saved for this address and browser profile.',
@@ -304,7 +312,7 @@ window.__ModuleLoader__.load({
         systemSound: '系统通知声音', silent: '静音', systemDefault: '系统默认提示音', completed: '本轮完成', attention: '等待你处理', error: '出错或中断', testScene: '测试场景', soundHelp: '只影响本设备在此主机上的系统通知。修改后请先保存再测试；是否播放仍受系统设置控制。',
         dingtalk: '钉钉群机器人', dingtalkSecret: '加签密钥（可选）', clearSecret: '移除已保存的加签密钥', dingtalkHelp: '粘贴机器人的完整 Webhook 地址；仅在机器人开启「加签」时填写密钥。若使用自定义关键词，可设置为 DSH。',
         templateHelp: '留空发送完整事件 JSON。可填写 JSON 对象或数组，支持 {{title}}、{{summary}}、{{sessionTitle}}、{{hostName}}；不加引号的 {{event}} 会插入完整事件对象。', templateExample: '使用此示例',
-        resetDelivery: '重置通知配置', resetConfirm: '清除此设备已保存的地址、凭据及声音偏好？设备身份和连接会保留。', confirmReset: '确认重置', cancel: '取消', resetDone: '该设备的通知配置已重置。', localAdminOnly: '需要在主机本机打开 DSH，并具有本机管理权限，才能重置设备配置。',
+        removeClient: '移除客户端', removeConfirm: '删除此客户端在主机上的登记、通知设置和待投递通知？此操作不会撤销访问授权，仍在线的客户端可能会以默认设置重新登记。', confirmRemove: '确认移除', removing: '正在移除…', cancel: '取消', removeDone: '已移除客户端记录；仍在线时可能会自动重新登记。', localAdminOnly: '只有在主机本机打开 DSH 的操作者才能移除客户端。',
         title: '桥接管理', host: '主机', browser: '浏览器客户端', tauri: 'Tauri 客户端',
         hostHelp: '管理当前主机，并查看已连接过的客户端。',
         browserHelp: '浏览器仅支持外部推送。设备身份保存在此访问地址和浏览器配置中。',

@@ -1,4 +1,4 @@
-import { ensureClient, MAPPING_TTL_MS, newId, PROTOCOL_VERSION } from './model.js';
+import { MAPPING_TTL_MS, newId, PROTOCOL_VERSION } from './model.js';
 
 const CLAIM_TTL_MS = 20_000;
 
@@ -62,7 +62,6 @@ export function createRoundTracker({ state, save, now = () => Date.now(), getHos
 
   function claim({ sessionId, requestId, clientId }) {
     if (![sessionId, requestId, clientId].every((id) => typeof id === 'string' && id.length > 0)) throw new Error('sessionId, requestId and clientId are required');
-    ensureClient(state, clientId);
     const key = claimKey(sessionId, requestId);
     const previous = state.pendingClaims[key];
     if (previous && previous.clientId && previous.clientId !== clientId) {

@@ -26,7 +26,7 @@ ELECTRON_RUN_AS_NODE=1 "$DSH_NODE_EXECUTABLE" --test test/webserver-runtime.test
 - `POST /_dsh-bridge/claim`
 - `POST /_dsh-bridge/presence`
 - `POST /_dsh-bridge/delivery`
-- `POST /_dsh-bridge/clients/:clientId/delivery/reset`（仅主机本机操作者）
+- `POST /_dsh-bridge/clients/:clientId/remove`（仅主机本机操作者）
 - `POST /_dsh-bridge/ack`
 - `GET /_dsh-bridge/state`
 - `WS /_dsh-bridge/ws`
@@ -36,7 +36,7 @@ Host 侧保存推送凭据；Client 只收到脱敏投递配置。
 
 从 Chrome 等浏览器通过局域网打开 DSH 后，在「设置 → 桥接管理」管理当前浏览器。浏览器身份按站点（协议、地址和端口）和浏览器配置保存，刷新不变；换地址、换浏览器配置或清除站点数据会登记为另一台客户端。浏览器仅支持外部推送；原生客户端可以为完成、待处理、异常分别选择静音或系统默认提示音，保存后可按场景测试。是否弹出横幅或播放声音仍受系统通知设置控制。
 
-从主机本机打开 DSH，在「设置 → 桥接管理 → 已登记的客户端」可重置单个设备的通知设置。不删除设备或断开连接，只清除外部推送地址、凭据、模板和声音偏好，恢复默认投递。重置要求 DSH 远程网关提供可信本机操作者标记，远程访问或缺少标记时不可用。
+从主机本机打开 DSH，在「设置 → 桥接管理 → 已登记的客户端」可移除单个设备。移除会断开该设备的通知连接，并清除其登记、通知设置、待投递通知和轮次认领。它不会撤销 DSH 配对，也不会封禁设备：原生端重连或浏览器再次发送在线心跳后，会以默认设置重新登记。此操作要求 DSH 远程网关提供可信本机操作者标记；远程访问或缺少标记时不可用。
 
 ## 钉钉机器人和 Webhook
 

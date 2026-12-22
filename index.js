@@ -60,6 +60,17 @@ function sanitizeHeaders(headers) {
 
 function safeError(error) { return error instanceof Error ? error.message : String(error); }
 
+function canRemoveClient(request) {
+  const headers = request.headers;
+  // Desktop verifies its renderer origin, then strips Origin and Fetch Metadata.
+  // A webpage on another origin cannot send the action header without a CORS preflight; we don't allow one.
+  if (request[localOperator] !== true || headers['x-dsh-bridge-action'] !== 'remove-client') return false;
+  if (headers['sec-fetch-site'] !== undefined && headers['sec-fetch-site'] !== 'same-origin') return false;
+  if (headers.origin === undefined) return true;
+  const origin = typeof headers.origin === 'string' && URL.parse(headers.origin);
+  return origin && ['http:', 'https:'].includes(origin.protocol) && origin.host === headers.host && origin.origin === headers.origin;
+}
+
 export function apply(ctx, config = {}) {
   const httpPort = Number(config.httpPort || DEFAULT_HTTP_PORT);
   const discoveryPort = Number(config.discoveryPort || DEFAULT_DISCOVERY_PORT);
@@ -70,6 +81,7 @@ export function apply(ctx, config = {}) {
   const save = createStateSaver(storagePath, state);
   const peers = new Map();
   const activity = new Map();
+  const pushControllers = new WeakMap();
   const disposers = [];
   let lastAddresses = getLanAddresses();
 
@@ -167,6 +179,11 @@ export function apply(ctx, config = {}) {
     return { ...event, sound: notificationSounds(client.delivery?.sounds)[scene] };
   }
 
+  function pushSignal(client) {
+    if (!pushControllers.has(client)) pushControllers.set(client, new AbortController());
+    return pushControllers.get(client).signal;
+  }
+
   async function route(clientId, event) {
     const client = state.clients[clientId];
     if (!client) return { delivered: false, reason: 'unknown-client' };
@@ -188,12 +205,13 @@ export function apply(ctx, config = {}) {
       const delivery = client.delivery;
       let lastDelivery;
       try {
-        const result = await sendPush(delivery, event);
-        forgetEvent(clientId, event.eventId, 'push');
+        const result = await sendPush(delivery, event, pushSignal(client));
         lastDelivery = { ok: true, channel: 'push', provider: result.provider, at: new Date().toISOString() };
       } catch (error) {
         lastDelivery = { ok: false, channel: 'push', error: safeError(error), at: new Date().toISOString() };
       }
+      if (state.clients[clientId] !== client) return { delivered: false, reason: 'unknown-client' };
+      if (lastDelivery.ok) forgetEvent(clientId, event.eventId, 'push');
       if (client.delivery === delivery) client.lastDelivery = lastDelivery;
       save();
       return { delivered: lastDelivery.ok, channel: 'push' };
@@ -204,9 +222,60 @@ export function apply(ctx, config = {}) {
   const tracker = createRoundTracker({ state, save, getHostName: () => state.hostName,
     getSessionTitle: (session) => ctx.get?.('sessionTitle')?.get(session)?.title, route });
 
+  function saveRegistration(clientId, existing) {
+    try { save(!existing); } catch (error) {
+      if (!existing) delete state.clients[clientId];
+      throw error;
+    }
+  }
+
+  function removeClient(client) {
+    const { clientId } = client;
+    const changes = [];
+    const change = (records, key, replacement) => {
+      if (!Object.hasOwn(records, key)) return;
+      changes.push([records, key, records[key]]);
+      if (replacement) records[key] = replacement;
+      else delete records[key];
+    };
+    const roundIds = new Set();
+    for (const pending of Object.values(state.pendingEvents[clientId] || {})) {
+      if (pending.event?.roundId) roundIds.add(pending.event.roundId);
+    }
+    change(state.clients, clientId);
+    change(state.pendingEvents, clientId);
+    for (const [key, claim] of Object.entries(state.pendingClaims)) {
+      if (claim.clientId === clientId) change(state.pendingClaims, key);
+    }
+    for (const [key, waiting] of Object.entries(state.settledWaiting)) {
+      if (waiting.round.ownerClientId !== clientId) continue;
+      roundIds.add(waiting.round.roundId);
+      change(state.settledWaiting, key);
+    }
+    for (const [key, round] of Object.entries(state.rounds)) {
+      if (round.ownerClientId !== clientId) continue;
+      roundIds.add(round.roundId);
+      // The round still runs, but this registration must never receive its notifications again.
+      change(state.rounds, key, { ...round, ownerClientId: null, ownerPending: false });
+    }
+    for (const [key, interaction] of Object.entries(state.interactions)) {
+      if (roundIds.has(interaction.roundId)) change(state.interactions, key);
+    }
+    try { save(true); } catch (error) {
+      for (const [records, key, old] of changes) records[key] = old;
+      throw error;
+    }
+    activity.delete(clientId);
+    const peer = peers.get(clientId);
+    peers.delete(clientId);
+    peer?.close();
+    pushControllers.get(client)?.abort();
+  }
+
   function onHello(peer, message) {
-    if (message.protocolVersion !== PROTOCOL_VERSION || !validClientId(message.clientId)) return peer.close();
+    if (peer.clientId || message.protocolVersion !== PROTOCOL_VERSION || !validClientId(message.clientId)) return peer.close();
     if (message.expectedHostId && message.expectedHostId !== state.hostId) return peer.close();
+    const existing = Object.hasOwn(state.clients, message.clientId);
     const client = ensureClient(state, message.clientId, {
       platform: message.platform || 'unknown',
       appVersion: message.appVersion || 'unknown',
@@ -216,10 +285,14 @@ export function apply(ctx, config = {}) {
     if (!client.nameRevision || client.nameRevision.issuer === client.clientId) {
       client.clientName = message.clientName || client.clientName;
     }
-    peers.set(client.clientId, peer);
+    try { saveRegistration(client.clientId, existing); } catch (error) {
+      peer.close();
+      throw error;
+    }
     touchClient(client.clientId);
-    save();
     peer.clientId = client.clientId;
+    peers.get(client.clientId)?.close();
+    peers.set(client.clientId, peer);
     peer.send({ type: 'welcome', ...discovery(), hostTime: new Date().toISOString(), clientName: client.clientName });
     for (const pending of Object.values(state.pendingEvents[client.clientId] || {})) {
       if ((pending.channel || 'ws') === 'ws' && Date.now() - pending.createdAt <= Math.min(replayWindowMs, MAPPING_TTL_MS)) peer.send(nativeNotice(client, pending.event));
@@ -227,13 +300,13 @@ export function apply(ctx, config = {}) {
   }
 
   function onPeerMessage(peer, message) {
-    if (!message || typeof message !== 'object') return;
+    if (peer.socket.destroyed || !message || typeof message !== 'object') return;
     const cleaned = pruneExpired();
     try {
       if (message.type === 'hello') return onHello(peer, message);
-      if (!peer.clientId) return peer.close();
+      if (!peer.clientId || peers.get(peer.clientId) !== peer) return peer.close();
       touchClient(peer.clientId, message.type === 'presence' ? message : null);
-      if (message.type === 'testNotification' && validClientId(message.requestId) && peers.get(peer.clientId) === peer) {
+      if (message.type === 'testNotification' && validClientId(message.requestId)) {
         peer.send(nativeNotice(state.clients[peer.clientId], { type: 'test-notification', hostId: state.hostId, requestId: message.requestId }, 'attention'));
       } else if (message.type === 'ack') {
         acknowledge(peer.clientId, message.eventId);
@@ -300,26 +373,21 @@ export function apply(ctx, config = {}) {
       if (request.method === 'GET' && (suffix === '/discover' || suffix === '/discovery')) return json(response, 200, discovery());
       if (request.method === 'GET' && suffix === '/health') return json(response, 200, { ok: true, ...discovery() });
       if (request.method === 'GET' && suffix === '/state') return json(response, 200, stateView(url.searchParams.get('clientId'), request[localOperator] === true));
-      const reset = suffix.match(/^\/clients\/([a-zA-Z0-9_-]{1,128})\/delivery\/reset$/);
-      if (request.method === 'POST' && reset) {
-        const origin = typeof request.headers.origin === 'string' && URL.parse(request.headers.origin);
-        if (request[localOperator] !== true || !origin || !['http:', 'https:'].includes(origin.protocol) || origin.host !== request.headers.host) {
-          return json(response, 403, { ok: false, error: '请在主机本机的 DSH 页面重置设备配置' });
-        }
-        const client = state.clients[reset[1]];
+      const remove = suffix.match(/^\/clients\/([^/]+)\/remove$/);
+      if (request.method === 'POST' && remove) {
+        if (!canRemoveClient(request)) return json(response, 403, { ok: false, error: '请在主机本机的 DSH 页面移除设备' });
+        const clientId = decodeURIComponent(remove[1]);
+        if (!validClientId(clientId)) throw new Error('invalid clientId');
+        const client = state.clients[clientId];
         if (!client) return json(response, 404, { ok: false, error: '未找到该设备' });
-        const oldDelivery = client.delivery;
-        const oldResult = client.lastDelivery;
-        client.delivery = defaultDelivery();
-        client.lastDelivery = null;
-        try { save(true); } catch (error) { client.delivery = oldDelivery; client.lastDelivery = oldResult; throw error; }
-        sendToPeer(client.clientId, { type: 'delivery-updated', clientId: client.clientId, delivery: publicDelivery(client.delivery) });
-        return json(response, 200, { ok: true, client: publicClient(client) });
+        removeClient(client);
+        return json(response, 200, { ok: true });
       }
       const body = await readBody(request);
       if (request.method !== 'POST') return text(response, 405, 'method not allowed');
       if (suffix === '/claim') {
         if (!validClientId(body.clientId)) throw new Error('invalid clientId');
+        if (!Object.hasOwn(state.clients, body.clientId)) return json(response, 404, { ok: false, error: '当前设备尚未登记' });
         const result = tracker.claim(body);
         return json(response, 200, { ok: true, claim: result });
       }
@@ -335,7 +403,7 @@ export function apply(ctx, config = {}) {
             client.clientName = browserName(clientId, request.headers?.['user-agent']);
             changed = true;
           }
-          if (changed) save();
+          if (changed) saveRegistration(clientId, Boolean(previous));
         }
         if (Object.hasOwn(state.clients, clientId)) touchClient(clientId, body);
         return json(response, 200, { ok: true });
@@ -350,7 +418,8 @@ export function apply(ctx, config = {}) {
       }
       const clientName = suffix.match(/^\/clients\/([^/]+)\/name$/);
       if (clientName) {
-        const client = ensureClient(state, decodeURIComponent(clientName[1]));
+        const client = state.clients[decodeURIComponent(clientName[1])];
+        if (!client) return json(response, 404, { ok: false, error: '当前设备尚未登记' });
         if (typeof body.clientName !== 'string' || !body.clientName.trim()) throw new Error('clientName is required');
         renameClient(client, body.clientName, state.hostId);
         return json(response, 200, { ok: true, client: publicClient(client) });
@@ -372,8 +441,8 @@ export function apply(ctx, config = {}) {
         if (body.channel !== undefined && body.channel !== 'push') throw new Error('invalid notification channel');
         const event = { protocolVersion: PROTOCOL_VERSION, type: 'needs-attention', eventId: `test:${Date.now()}`, hostId: state.hostId, hostName: state.hostName, sessionId: body.sessionId || 'test', roundId: 'test', sessionTitle: 'DSH 测试通知', time: new Date().toISOString() };
         const delivery = client.delivery;
-        const result = await sendPush(delivery, event);
-        if (client.delivery === delivery) {
+        const result = await sendPush(delivery, event, pushSignal(client));
+        if (state.clients[client.clientId] === client && client.delivery === delivery) {
           client.lastDelivery = { ok: true, channel: 'push', provider: result.provider, at: new Date().toISOString() }; save();
         }
         return json(response, 200, { ok: true, provider: result.provider });

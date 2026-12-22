@@ -31,7 +31,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
   });
   let plugin = ctx.plugin({ apply, inject }, config);
   const web = ctx.plugin(WebServer, { host: '127.0.0.1', port: 0, compression: 'none' });
-  let socket;
+  const sockets = [];
   try {
     for (let i = 0; i < 100 && !ctx.get('webServer')?.port; i++) await delay(10);
     const url = `${ctx.get('webServer').getOrigin()}/_dsh-bridge`;
@@ -47,18 +47,28 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
         .on('error', reject);
     });
     assert.equal(status, 401);
-    socket = new WebSocket(`${url.replace('http:', 'ws:')}/ws`, { headers });
-    const next = (type) => new Promise((resolve, reject) => {
+    let socket;
+    const next = (type, peer = socket) => new Promise((resolve, reject) => {
       const signal = AbortSignal.timeout(3000);
       signal.addEventListener('abort', () => reject(signal.reason), { once: true });
-      socket.addEventListener(type, resolve, { once: true, signal });
-      socket.addEventListener('error', reject, { once: true, signal });
+      peer.addEventListener(type, resolve, { once: true, signal });
+      peer.addEventListener('error', reject, { once: true, signal });
     });
-    await next('open');
     const clientId = 'integration-client';
-    const welcome = next('message');
-    socket.send(JSON.stringify({ type: 'hello', protocolVersion, expectedHostId: hostId, clientId }));
-    assert.equal(JSON.parse((await welcome).data).hostId, hostId);
+    const connect = async (messages = []) => {
+      const peer = new WebSocket(`${url.replace('http:', 'ws:')}/ws`, { headers });
+      sockets.push(peer);
+      peer.addEventListener('message', ({ data }) => messages.push(JSON.parse(data)));
+      await next('open', peer);
+      const welcome = next('message', peer);
+      peer.send(JSON.stringify({ type: 'hello', protocolVersion, expectedHostId: hostId, clientId, clientName: 'Native name' }));
+      assert.equal(JSON.parse((await welcome).data).hostId, hostId);
+      return peer;
+    };
+    socket = await connect();
+    const superseded = next('close');
+    socket = await connect();
+    await superseded;
     const renamed = next('message');
     socket.send(JSON.stringify({ type: 'setClientName', clientId: 'another-device', clientName: '我的客户端' }));
     const updated = JSON.parse((await renamed).data);
@@ -74,8 +84,11 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     const probe = { clientId, channel: 'ws' };
     assert.equal((await post('/test-notification', probe, false)).status, 401);
     assert.equal((await post('/test-notification', { ...probe, clientId: 'not-registered' })).status, 404);
-    assert.equal((await post('/clients/offline-client/name', { clientName: 'Offline' })).status, 200);
-    assert.equal((await post('/test-notification', { ...probe, clientId: 'offline-client' })).status, 409);
+    const browserId = `browser-${'b'.repeat(32)}`;
+    const browserHeartbeat = () => post('/presence', { clientId: browserId });
+    assert.equal((await browserHeartbeat()).status, 200);
+    assert.equal((await post(`/clients/${browserId}/name`, { clientName: 'Browser name' })).status, 200);
+    assert.equal((await post('/test-notification', { ...probe, clientId: browserId })).status, 409);
     const deliveryChanged = next('message');
     const delivery = await post('/delivery', { clientId, delivery: { mode: 'ws', provider: 'dingtalk', endpoint: 'https://oapi.dingtalk.com/robot/send?access_token=fixture-only', token: 'SECfixture', sounds: { completed: true, error: true, attention: false } } });
     const saved = await delivery.json();
@@ -121,18 +134,66 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     assert.deepEqual([event.type, event.hostId, event.sessionId], ['round-finished', hostId, sessionId]);
     assert.deepEqual([event.sessionTitle, event.summary, event.sound], ['最新会话标题', '本轮已完成，打开会话查看结果。', true]);
 
-    const resetPath = `/clients/${clientId}/delivery/reset`;
-    assert.equal((await post(resetPath, {}, false)).status, 401);
-    const reset = (extra = {}) => fetch(`${url}${resetPath}`, { method: 'POST', headers: { ...headers, origin: new URL(url).origin, ...extra }, body: '{}' });
-    assert.equal((await reset()).status, 403, 'an authenticated client cannot act as a Host operator');
-    assert.equal((await reset({ 'x-fixture-local': 'yes', origin: 'https://unrelated.example' })).status, 403);
-    const resetNotice = next('message');
-    const resetReply = await reset({ 'x-fixture-local': 'yes' });
-    assert.equal(resetReply.status, 200);
-    assert.equal(JSON.parse((await resetNotice).data).type, 'delivery-updated');
-    const resetClient = (await resetReply.json()).client;
-    assert.deepEqual([resetClient.clientId, resetClient.clientName, resetClient.delivery.mode, resetClient.delivery.hasToken, resetClient.delivery.endpointLabel], [clientId, '我的客户端', 'ws', false, '']);
-    assert.doesNotMatch(readFileSync(config.storagePath, 'utf8'), /fixture-only|SECfixture/);
+    const getClient = async (id) => (await (await fetch(`${url}/state?clientId=${id}`, { headers })).json()).client;
+    const disk = () => JSON.parse(readFileSync(config.storagePath, 'utf8'));
+    const claim = (id, sessionId) => post('/claim', { clientId: id, sessionId, requestId: sessionId });
+    assert.equal((await claim(clientId, 'pending')).status, 200);
+    assert.equal((await claim(browserId, 'other-pending')).status, 200);
+    const active = { id: 'active' };
+    assert.equal((await claim(clientId, active.id)).status, 200);
+    ctx.emit(scopeTarget(active, active), 'agent/inbox/inserted', { agent: active, message: { source: { kind: 'user', rpcId: active.id } } });
+    assert.equal((await presence(true)).status, 200);
+
+    const removePath = (id) => `/clients/${id}/remove`;
+    const actionHeader = { 'x-dsh-bridge-action': 'remove-client' };
+    const marked = { 'x-fixture-local': 'yes' };
+    const remove = (id, extra) => fetch(`${url}${removePath(id)}`, { method: 'POST', headers: { ...headers, ...extra }, body: '{}' });
+    assert.equal((await post(removePath(clientId), {}, false)).status, 401);
+    assert.equal((await remove(clientId, actionHeader)).status, 403, 'pairing alone cannot act as a Host operator');
+    assert.equal((await remove(clientId, marked)).status, 403, 'browser form submissions cannot set the action header');
+    assert.equal((await remove(clientId, { ...marked, ...actionHeader, origin: 'https://unrelated.example' })).status, 403);
+    assert.equal((await remove(clientId, { ...marked, ...actionHeader, 'sec-fetch-site': 'same-site' })).status, 403);
+    const preflight = await fetch(`${url}${removePath(clientId)}`, { method: 'OPTIONS', headers: { ...headers, ...marked, origin: 'https://unrelated.example', 'access-control-request-method': 'POST', 'access-control-request-headers': 'x-dsh-bridge-action' } });
+    assert.equal(preflight.status, 405);
+    assert.equal(preflight.headers.get('access-control-allow-origin'), null);
+    assert.equal((await post(`/clients/${clientId}/delivery/reset`, {})).status, 404);
+    const disconnected = next('close');
+    // Installed Desktop's protocol handler strips Origin and Sec-Fetch-Site before forwarding.
+    assert.equal((await remove(clientId, { ...marked, ...actionHeader })).status, 200);
+    await disconnected;
+    assert.equal((await remove(clientId, { ...marked, ...actionHeader })).status, 404);
+    const removed = disk();
+    assert.equal(removed.clients[clientId], undefined);
+    assert.equal(removed.pendingEvents[clientId], undefined);
+    assert.equal(removed.pendingClaims['pending:pending'], undefined);
+    assert.equal(removed.pendingClaims['other-pending:other-pending'].clientId, browserId);
+    assert.deepEqual([removed.rounds.active.ownerClientId, removed.rounds.active.ownerPending], [null, false]);
+    assert.equal(removed.clients[browserId].clientName, 'Browser name');
+    assert.doesNotMatch(JSON.stringify(removed), /fixture-only|SECfixture/);
+    assert.equal((await presence(true)).status, 200, 'stale native HTTP presence does not re-register a disconnected peer');
+    assert.equal((await claim(clientId, 'stale')).status, 404);
+    assert.equal((await post(`/clients/${clientId}/name`, { clientName: 'Stale name' })).status, 404);
+    assert.equal(await getClient(clientId), null);
+
+    const rejoinedMessages = [];
+    socket = await connect(rejoinedMessages);
+    const rejoined = await getClient(clientId);
+    assert.deepEqual([rejoined.clientName, rejoined.presence, rejoined.lastDelivery, rejoined.delivery.mode, rejoined.delivery.hasToken, rejoined.delivery.endpointLabel], ['Native name', null, null, 'ws', false, '']);
+    assert.deepEqual(rejoined.delivery.sounds, { completed: false, attention: true, error: true });
+    assert.equal(disk().clients[clientId].clientName, 'Native name', 're-registration is persisted immediately');
+    ctx.emit(scopeTarget(active, active), 'agent/status', { agent: active, status: 'idle' });
+    const afterRejoin = next('message');
+    assert.equal((await post('/test-notification', probe)).status, 200);
+    assert.equal(JSON.parse((await afterRejoin).data).test, true);
+    assert.deepEqual(rejoinedMessages.map(({ type, test }) => [type, test]), [['welcome', undefined], ['needs-attention', true]]);
+
+    assert.equal((await remove(browserId, { ...marked, ...actionHeader, origin: new URL(url).origin, 'sec-fetch-site': 'same-origin' })).status, 200);
+    assert.equal(await getClient(browserId), null);
+    assert.equal((await browserHeartbeat()).status, 200);
+    const browser = await getClient(browserId);
+    assert.deepEqual([browser.platform, browser.delivery.mode, browser.delivery.hasToken], ['browser', 'ws', false]);
+    assert.notEqual(browser.clientName, 'Browser name');
+    assert.equal(disk().clients[browserId].clientName, browser.clientName);
 
     const closed = next('close');
     await plugin.dispose();
@@ -141,7 +202,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     plugin = ctx.plugin({ apply, inject }, config);
     assert.equal((await (await discover()).json()).hostId, hostId);
   } finally {
-    socket?.close();
+    for (const peer of sockets) peer.close();
     await plugin.dispose();
     await web.dispose();
     off();
