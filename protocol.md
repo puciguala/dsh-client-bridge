@@ -29,6 +29,8 @@ Host 返回：`welcome(...discover, hostTime, clientName)`。
 - `needs-attention`: `eventId = roundId + ":" + interactionType + ":" + interactionId`
 - `host-updated`、`client-updated`、`endpoints-updated`、`delivery-updated`
 
+结构化提问和需要用户决定的授权都会产生 `needs-attention`；DSH 没有提供请求 ID 时由桥接插件为本次请求生成 ID。通知不会附带提问内容或授权细节，也不会代替用户回答。
+
 原生投递包含 `sessionTitle`、`summary` 和布尔字段 `sound`。`sound` 由设备在此 Host 的 `delivery.sounds` 决定：`completed` 默认静音、`attention` 和 `error` 默认请求系统提示音。不影响外部推送。
 
 外推配置可保存 `delivery.messageTemplate`（可选普通文本，最多 4096 字符，传空字符串恢复默认）。测试通知和真实事件共用正文展开。钉钉将展开结果写入 `text.content`，Bark 写入 `body`；通用 Webhook 可在 JSON 模板中用 `{{message}}` 引用，或在没配置 JSON 模板时将自定义正文随原始事件的 `message` 字段发送。不配置正文或 JSON 模板的通用 Webhook 仍接收原始事件。

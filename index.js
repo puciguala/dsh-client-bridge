@@ -508,14 +508,17 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  function approvalRequest(request, next) {
-    tracker.attention(this?.agent || request?.agent, request, 'approval');
-    return next();
-  }
-
-  function questionRequest(request, next) {
-    tracker.attention(this?.agent || request?.agent, request, 'question');
-    return next();
+  function observeAttention(type) {
+    const logError = (error) => console.warn('[dsh-client-bridge] failed to notify pending input', safeError(error));
+    return (request, next) => {
+      try {
+        const interactionType = request?.questions?.some((item) => item.intent?.kind === 'approval') ? 'approval' : type;
+        void tracker.attention(request?.agent, request, interactionType)?.catch(logError);
+      } catch (error) {
+        logError(error);
+      }
+      return next();
+    };
   }
 
   ctx.effect(() => {
@@ -526,8 +529,13 @@ export function apply(ctx, config = {}) {
       unregister();
       throw error;
     }
-    for (const [event, listener] of [['agent/inbox/inserted', inboxInserted], ['agent/status', statusChanged], ['agent/error', agentError], ['session/event', sessionEvent], ['approval/request', approvalRequest], ['user-questions/request', questionRequest]]) {
-      try { disposers.push(ctx.on(event, listener)); } catch (error) { console.warn(`[dsh-client-bridge] listener ${event} unavailable`, error?.message || error); }
+    // The Web answerer can claim a waterfall without calling next(). Observe before it.
+    const beforeAnswerers = { prepend: true };
+    for (const [event, listener, options] of [
+      ['agent/inbox/inserted', inboxInserted], ['agent/status', statusChanged], ['agent/error', agentError], ['session/event', sessionEvent],
+      ['approval/request', observeAttention('approval'), beforeAnswerers], ['user-questions/request', observeAttention('question'), beforeAnswerers],
+    ]) {
+      try { disposers.push(ctx.on(event, listener, options)); } catch (error) { console.warn(`[dsh-client-bridge] listener ${event} unavailable`, error?.message || error); }
     }
     const udpStop = startUdpDiscovery({ port: discoveryPort, getResponse: (request) => ({ type: 'discovered', nonce: request.nonce, ...discovery() }), onError: (error) => console.warn('[dsh-client-bridge] UDP discovery disabled', error?.message || error) });
     const addressTimer = setInterval(() => {

@@ -28,6 +28,7 @@ function summaryOf(type, { result, interactionType }) {
 export function createRoundTracker({ state, save, now = () => Date.now(), getHostName, getSessionTitle, route }) {
   const outcomes = new Map();
   const seenInteractions = new Map();
+  const localInteractionIds = new WeakMap();
   const recovered = new Set(Object.values(state.rounds).map((round) => round.roundId));
   let disposed = false;
   const isCurrent = (round, at = now()) => Date.parse(round.startedAt) > at - MAPPING_TTL_MS;
@@ -144,16 +145,21 @@ export function createRoundTracker({ state, save, now = () => Date.now(), getHos
     return round;
   }
 
-function interactionId(request) {
-    return request?.interactionId || request?.id || request?.callId || request?.wait?.callId || request?.timeout?.id || request?.request?.id || null;
-}
+  function interactionId(request) {
+    const id = request.interactionId || request.id || request.callId || request.wait?.callId || request.timeout?.id || request.request?.id;
+    if (id) return id;
+    // Plain questions and some approvals have no request ID. Question item IDs
+    // identify answers within a request and can recur in later requests.
+    if (!localInteractionIds.has(request)) localInteractionIds.set(request, newId());
+    return localInteractionIds.get(request);
+  }
 
   function attention(agent, request, interactionType) {
+    if (!request || typeof request !== 'object' || request.signal?.aborted) return;
     const sessionId = getSessionId(agent, request);
     const round = sessionId && activeRound(sessionId);
     if (!round || !round.ownerClientId) return;
     const id = interactionId(request);
-    if (!id) return;
     const event = buildEvent(round, 'needs-attention', { interactionId: id, interactionType, sessionTitle: titleOf(agent?.session) || round.sessionTitle });
     const legacy = state.interactions[`${interactionType}:${id}`];
     if (legacy?.roundId === round.roundId || state.pendingEvents[round.ownerClientId]?.[event.eventId]) return;
@@ -161,7 +167,7 @@ function interactionId(request) {
     if (!seen) seenInteractions.set(round.roundId, seen = new Set());
     if (seen.has(event.eventId)) return;
     seen.add(event.eventId);
-    route(round.ownerClientId, event);
+    return route(round.ownerClientId, event);
   }
 
   function buildEvent(round, type, extra = {}) {
