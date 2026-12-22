@@ -40,6 +40,7 @@ try {
   async function request(path, body) {
     const req = {
       url: `/_dsh-bridge${path}`, method: body ? 'POST' : 'GET',
+      headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
       async *[Symbol.asyncIterator]() { if (body) yield Buffer.from(JSON.stringify(body)); },
     };
     const res = { setHeader() {}, end(value) { this.body = JSON.parse(value); } };
@@ -62,6 +63,7 @@ try {
   assert.equal(disk().clients[clientId].presence, undefined);
   assert.equal(disk().clients[clientId].lastSeen, undefined);
   const defaultName = disk().clients[clientId].clientName;
+  assert.equal(defaultName, 'Mac 的 Browser aaaaaa');
   assert.equal((await request(`/clients/${clientId}/name`, { clientName: 'LAN Chrome' })).status, 200);
   const first = await request('/delivery', { clientId, delivery: { mode: 'push', provider: 'webhook', endpoint: 'https://example.test/hook?key=sample' } });
   assert.equal(first.body.delivery.endpointLabel, 'https://example.test/••••');

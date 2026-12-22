@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 const storage = new Map();
-function start(url, localStorage = { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) }, uiWorkspace = null) {
+function start(url, localStorage = { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) }, uiWorkspace = null, native = false) {
   const registrations = [];
   const requests = [];
   const disposers = [];
@@ -29,7 +29,7 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
       effect: (effect) => disposers.push(effect()),
       inject: uiWorkspace ? (names, callback) => { assert.equal(names.length, 1); assert.equal(names[0], 'uiWorkspace'); callback({ uiWorkspace }); } : undefined,
     }) },
-    URLSearchParams, crypto: webcrypto, localStorage, location: new URL(url),
+    URLSearchParams, crypto: webcrypto, localStorage, location: new URL(url), __DSH_SHELL__: native,
     fetch: async (path, init) => { requests.push({ path, body: JSON.parse(init.body) }); },
     document: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false }),
     addEventListener: events.addEventListener.bind(events),
@@ -39,8 +39,15 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
   };
   scope.window = scope;
   runInNewContext(source, scope);
-  assert.deepEqual(registrations, ['settings.section']);
-  return { requests, timers, events, stop() {
+  assert.deepEqual(registrations, native ? [] : ['settings.section']);
+  return { requests, timers, events, identify(clientId) {
+    scope.__DSH_CLIENT_ID__ = clientId;
+    scope.__DSH_CLIENT_MODE__ = 'client';
+    events.dispatchEvent(new Event('dsh-shell-identity'));
+    assert.deepEqual(registrations, ['settings.section']);
+  }, async prompt() {
+    await scope.fetch('/api/prompt', { body: JSON.stringify({ requestId: 'request', sessionId: 'session', mode: 'message' }) });
+  }, stop() {
     for (const dispose of disposers) dispose();
     const count = requests.length;
     events.dispatchEvent(new Event('focus'));
@@ -69,6 +76,18 @@ reloaded.stop();
 const tauri = start(`${http}/?dshClientId=tauri-1&dshClientMode=client`);
 assert.equal(tauri.requests[0].body.clientId, 'tauri-1');
 tauri.stop();
+for (const origin of [http, 'http://100.98.236.52:3081']) {
+  // DSH authentication redirects to / without preserving the original URL parameters.
+  const paired = start(`${origin}/`, undefined, null, true);
+  assert.equal(paired.requests.length, 0, 'never register a Browser while waiting for the shell');
+  paired.identify('tauri-1');
+  paired.identify('tauri-1');
+  assert.equal(paired.requests.length, 1);
+  assert.equal(paired.requests[0].body.clientId, 'tauri-1');
+  await paired.prompt();
+  assert.deepEqual(paired.requests[1], { path: '/_dsh-bridge/claim', body: { sessionId: 'session', requestId: 'request', clientId: 'tauri-1' } });
+  paired.stop();
+}
 const opened = [];
 const selection = {
   value: 'restored-session',

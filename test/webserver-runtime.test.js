@@ -49,9 +49,17 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     const welcome = next('message');
     socket.send(JSON.stringify({ type: 'hello', protocolVersion, expectedHostId: hostId, clientId }));
     assert.equal(JSON.parse((await welcome).data).hostId, hostId);
+    const renamed = next('message');
+    socket.send(JSON.stringify({ type: 'setClientName', clientId: 'another-device', clientName: '我的客户端' }));
+    const updated = JSON.parse((await renamed).data);
+    assert.deepEqual([updated.type, updated.clientId, updated.clientName], ['client-updated', clientId, '我的客户端']);
 
     const sessionId = 'integration-session';
     const requestId = 'integration-request';
+    const pagePresence = await fetch(`${url}/presence`, { method: 'POST', headers, body: JSON.stringify({ clientId, visible: true, foreground: false, activeSessionId: sessionId }) });
+    assert.equal(pagePresence.status, 200);
+    const { clients } = await (await fetch(`${url}/state`, { headers })).json();
+    assert.deepEqual(clients.map(({ clientId, clientName, presence }) => [clientId, clientName, presence.activeSessionId]), [[clientId, '我的客户端', sessionId]]);
     const claim = await fetch(`${url}/claim`, { method: 'POST', headers, body: JSON.stringify({ sessionId, requestId, clientId }) });
     assert.equal(claim.status, 200);
     const notification = next('message');

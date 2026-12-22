@@ -7,9 +7,9 @@ window.__ModuleLoader__.load({
 
     function params() {
       const query = new URLSearchParams(window.location.search);
-      const mode = query.get('dshClientMode') || window.__DSH_CLIENT_MODE__;
-      const injectedId = query.get('dshClientId') || window.__DSH_CLIENT_ID__ || '';
-      const nativeSessionId = query.get('dshClientMode') === 'client' && query.get('dshClientId') && query.get('dshOpenSession') || '';
+      const mode = window.__DSH_CLIENT_MODE__ || query.get('dshClientMode');
+      const injectedId = window.__DSH_CLIENT_ID__ || query.get('dshClientId') || '';
+      const nativeSessionId = mode === 'client' && injectedId && query.get('dshOpenSession') || '';
       const { hostname, protocol } = window.location;
       const loopback = /^(?:localhost\.?|127(?:\.\d{1,3}){3}|\[::1\]|::1)$/i.test(hostname);
       const browser = !injectedId && mode !== 'host' && /^https?:$/.test(protocol) && !loopback;
@@ -289,29 +289,42 @@ window.__ModuleLoader__.load({
       },
     };
 
+    function mount(ctx) {
+      const config = params();
+      const cleanupClaim = config.clientId ? installPromptClaim(config) : () => {};
+      const cleanupPresence = (() => {
+        if (!config.clientId) return () => {};
+        const heartbeat = () => fetch(`${PREFIX}/presence`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clientId: config.clientId, foreground: document.visibilityState === 'visible' && document.hasFocus(), visible: document.visibilityState === 'visible', activeSessionId: activeSessionId() }) }).catch(() => {});
+        heartbeat();
+        const timer = setInterval(heartbeat, 5000);
+        window.addEventListener('focus', heartbeat);
+        window.addEventListener('blur', heartbeat);
+        document.addEventListener('visibilitychange', heartbeat);
+        return () => { clearInterval(timer); window.removeEventListener('focus', heartbeat); window.removeEventListener('blur', heartbeat); document.removeEventListener('visibilitychange', heartbeat); };
+      })();
+      const cleanupNativeSession = installNativeSession(config, ctx);
+      const id = 'dsh-client-bridge';
+      const disposeLocale = ctx.locale.register(id, translations);
+      const t = ctx.locale.bind(id);
+      const disposeSettings = ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id, order: 999, label: () => t('title') }, () =>
+        h(BridgePanel, { config, t }),
+      ));
+      return () => { cleanupClaim(); cleanupPresence(); cleanupNativeSession(); disposeSettings(); disposeLocale(); };
+    }
+
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
-        const config = params();
-        const cleanupClaim = config.clientId ? installPromptClaim(config) : () => {};
-        const cleanupPresence = (() => {
-          if (!config.clientId) return () => {};
-          const heartbeat = () => fetch(`${PREFIX}/presence`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clientId: config.clientId, foreground: document.visibilityState === 'visible' && document.hasFocus(), visible: document.visibilityState === 'visible', activeSessionId: activeSessionId() }) }).catch(() => {});
-          heartbeat();
-          const timer = setInterval(heartbeat, 5000);
-          window.addEventListener('focus', heartbeat);
-          window.addEventListener('blur', heartbeat);
-          document.addEventListener('visibilitychange', heartbeat);
-          return () => { clearInterval(timer); window.removeEventListener('focus', heartbeat); window.removeEventListener('blur', heartbeat); document.removeEventListener('visibilitychange', heartbeat); };
-        })();
-        const cleanupNativeSession = installNativeSession(config, ctx);
-        const id = 'dsh-client-bridge';
-        const disposeLocale = ctx.locale.register(id, translations);
-        const t = ctx.locale.bind(id);
-        const disposeSettings = ctx.slots.inject('settings.section', () => ctx.slots.register({ name: 'settings.section', id, order: 999, label: () => t('title') }, () =>
-          h(BridgePanel, { config, t }),
-        ));
-        ctx.effect(() => () => { cleanupClaim(); cleanupPresence(); cleanupNativeSession(); disposeSettings(); disposeLocale(); });
+        ctx.effect(() => {
+          if (!window.__DSH_SHELL__ || window.__DSH_CLIENT_ID__) return mount(ctx);
+          // A pairing redirect may remove the URL parameters before the native page-load hook runs.
+          let stop;
+          const ready = () => {
+            if (window.__DSH_CLIENT_ID__ && !stop) stop = mount(ctx);
+          };
+          window.addEventListener('dsh-shell-identity', ready);
+          return () => { window.removeEventListener('dsh-shell-identity', ready); stop?.(); };
+        });
       },
     };
   },

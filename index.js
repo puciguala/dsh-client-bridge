@@ -10,6 +10,16 @@ const PREFIX = '/_dsh-bridge';
 const browserClientId = /^browser-[a-f0-9]{32}$/;
 const validClientId = (value) => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(value);
 
+function browserName(clientId, agent = '') {
+  const device = /iPhone|iPad|iPod/i.test(agent) ? 'iOS'
+    : /Android/i.test(agent) ? 'Android'
+    : /CrOS/i.test(agent) ? 'ChromeOS'
+    : /Windows/i.test(agent) ? 'Windows'
+    : /Macintosh/i.test(agent) ? 'Mac'
+    : /Linux/i.test(agent) ? 'Linux' : '设备';
+  return `${device} 的 Browser ${clientId.slice(-6)}`;
+}
+
 export const inject = ['webServer'];
 
 async function readBody(request, maxBytes = 256 * 1024) {
@@ -214,6 +224,8 @@ export function apply(ctx, config = {}) {
       touchClient(peer.clientId, message.type === 'presence' ? message : null);
       if (message.type === 'ack') {
         acknowledge(peer.clientId, message.eventId);
+      } else if (message.type === 'setClientName' && typeof message.clientName === 'string' && message.clientName.trim()) {
+        renameClient(state.clients[peer.clientId], message.clientName, peer.clientId);
       } else if (message.type === 'setDelivery' && message.delivery) {
         updateDelivery(peer.clientId, message.delivery);
       } else if (message.type === 'claimPrompt') {
@@ -222,6 +234,13 @@ export function apply(ctx, config = {}) {
     } finally {
       saveCleanup(cleaned);
     }
+  }
+
+  function renameClient(client, name, issuer) {
+    client.clientName = name.trim().slice(0, 128);
+    client.nameRevision = { counter: (client.nameRevision?.counter || 0) + 1, issuer };
+    save();
+    for (const peer of peers.values()) peer.send({ type: 'client-updated', clientId: client.clientId, clientName: client.clientName, nameRevision: client.nameRevision });
   }
 
   function updateDelivery(clientId, input) {
@@ -263,10 +282,16 @@ export function apply(ctx, config = {}) {
       if (suffix === '/presence') {
         const { clientId } = body;
         if (!validClientId(clientId)) throw new Error('invalid clientId');
-        if (browserClientId.test(clientId) && state.clients[clientId]?.platform !== 'browser') {
-          const client = ensureClient(state, clientId, { platform: 'browser' });
-          if (!client.nameRevision && client.clientName === `设备-${clientId.slice(0, 6)}`) client.clientName = `Browser ${clientId.slice(-6)}`;
-          save();
+        if (browserClientId.test(clientId)) {
+          const previous = state.clients[clientId];
+          const client = ensureClient(state, clientId);
+          let changed = !previous || client.platform !== 'browser';
+          client.platform = 'browser';
+          if (!client.nameRevision && [undefined, `设备-${clientId.slice(0, 6)}`, `Browser ${clientId.slice(-6)}`].includes(client.clientName)) {
+            client.clientName = browserName(clientId, request.headers?.['user-agent']);
+            changed = true;
+          }
+          if (changed) save();
         }
         if (Object.hasOwn(state.clients, clientId)) touchClient(clientId, body);
         return json(response, 200, { ok: true });
@@ -283,10 +308,7 @@ export function apply(ctx, config = {}) {
       if (clientName) {
         const client = ensureClient(state, decodeURIComponent(clientName[1]));
         if (typeof body.clientName !== 'string' || !body.clientName.trim()) throw new Error('clientName is required');
-        client.clientName = body.clientName.trim().slice(0, 128);
-        client.nameRevision = { counter: (client.nameRevision?.counter || 0) + 1, issuer: state.hostId };
-        save();
-        for (const peer of peers.values()) peer.send({ type: 'client-updated', clientId: client.clientId, clientName: client.clientName, nameRevision: client.nameRevision });
+        renameClient(client, body.clientName, state.hostId);
         return json(response, 200, { ok: true, client: publicClient(client) });
       }
       if (suffix === '/test-notification') {
