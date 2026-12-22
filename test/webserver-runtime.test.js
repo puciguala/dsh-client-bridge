@@ -19,7 +19,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
   const { installConnection } = require('@deepseek-ai/dsh-client-connection/client');
   const { spec } = require('@deepseek-ai/dsh-api-session-controller/remote').default;
   const tmp = mkdtempSync(join(tmpdir(), 'dsh-bridge-runtime-'));
-  const config = { storagePath: join(tmp, 'state.json'), discoveryPort: '0' };
+const config = { storagePath: join(tmp, 'state.json'), discoveryPort: '0' };
   const ctx = new Context();
   const mark = ctx.on('webserver/request', (req, _res, next) => {
     if (req.headers['x-fixture-local'] === 'yes') Object.defineProperty(req, Symbol.for('dsh-remote-mobile.local-operator'), { value: true });
@@ -40,7 +40,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     if (target.hostname === '127.0.0.1') return realFetch(input, init);
     assert.equal(target.origin + target.pathname, 'https://oapi.dingtalk.com/robot/send');
     pushes.push({ token: target.searchParams.get('access_token'), body: JSON.parse(init.body) });
-    return Response.json({ errcode: 0 });
+    return Response.json(pushes.at(-1).body.text.content.includes('值班通知') ? { errcode: 0 } : { errcode: 310000, errmsg: 'keywords not in content' });
   };
   try {
     for (let i = 0; i < 100 && !ctx.get('webServer')?.port; i++) await delay(10);
@@ -161,11 +161,24 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     assert.equal((await prompt('visible-ws')).ok, true);
     await delay(50);
     assert.equal(messages.length, wsCount);
+    const messageTemplate = '值班通知｜{{type}} · {{sessionTitle}}\n{{summary}}';
     for (const [id, token] of [[clientId, 'fixture-owner'], [browserId, 'fixture-other']]) {
-      assert.equal((await post('/delivery', { clientId: id, delivery: { mode: 'push', provider: 'dingtalk', endpoint: `https://oapi.dingtalk.com/robot/send?access_token=${token}` } })).status, 200);
+      const updated = await post('/delivery', { clientId: id, delivery: { mode: 'push', provider: 'dingtalk', endpoint: `https://oapi.dingtalk.com/robot/send?access_token=${token}`, messageTemplate } });
+      assert.equal(updated.status, 200);
+      assert.equal((await updated.json()).delivery.messageTemplate, messageTemplate);
     }
+    const readState = async () => (await fetch(`${url}/state?clientId=${clientId}`, { headers })).json();
+    const view = await readState();
+    assert.equal(view.client.delivery.messageTemplate, messageTemplate);
+    assert.ok(view.clients.every((client) => client.delivery.messageTemplate === undefined));
+    for (const invalid of [123, 'x'.repeat(4097)]) {
+      assert.equal((await post('/delivery', { clientId, delivery: { mode: 'push', messageTemplate: invalid } })).status, 400);
+    }
+    assert.equal((await readState()).client.delivery.messageTemplate, messageTemplate);
+    assert.equal(JSON.parse(readFileSync(config.storagePath, 'utf8')).clients[clientId].delivery.messageTemplate, messageTemplate);
     assert.equal((await post('/test-notification', { clientId })).status, 200);
     assert.deepEqual(pushes.map((push) => push.token), ['fixture-owner']);
+    assert.match(pushes[0].body.text.content, /^值班通知｜需要处理 · DSH 测试通知\n/);
     completeOnAdmission = false;
     const release = Promise.withResolvers();
     agent.whenIdle = () => release.promise;
@@ -185,7 +198,8 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     release.resolve();
     for (let i = 0; i < 50 && pushes.length < 2; i++) await delay(10);
     assert.deepEqual(pushes.map((push) => push.token), ['fixture-owner', 'fixture-owner']);
-    assert.match(pushes[1].body.text.content, /DSH 轮次完成 · 最新会话标题/);
+    assert.equal(pushes[1].body.text.content, '值班通知｜轮次完成 · 最新会话标题\n本轮已完成，打开会话查看结果。');
+    assert.equal((await readState()).client.lastDelivery.ok, true);
     assert.equal(messages.filter(({ type }) => type === 'round-finished').length, 1, 'explicit push is not duplicated over WS');
 
     const getClient = async (id) => (await (await fetch(`${url}/state?clientId=${id}`, { headers })).json()).client;
@@ -248,6 +262,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     assert.deepEqual([browser.platform, browser.delivery.mode, browser.delivery.hasToken], ['browser', 'ws', false]);
     assert.notEqual(browser.clientName, 'Browser name');
     assert.equal(disk().clients[browserId].clientName, browser.clientName);
+    assert.equal((await post('/delivery', { clientId: browserId, delivery: { mode: 'push', provider: 'webhook', endpoint: 'https://example.test/hook', messageTemplate } })).status, 200);
 
     const closed = next('close');
     await plugin.dispose();
@@ -255,6 +270,9 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     assert.equal((await discover()).status, 404);
     plugin = ctx.plugin({ apply, inject }, config);
     assert.equal((await (await discover()).json()).hostId, hostId);
+    assert.equal((await getClient(browserId)).delivery.messageTemplate, messageTemplate);
+    assert.equal((await post('/delivery', { clientId: browserId, delivery: { mode: 'push', messageTemplate: '' } })).status, 200);
+    assert.equal(disk().clients[browserId].delivery.messageTemplate, '');
   } finally {
     globalThis.fetch = realFetch;
     for (const peer of sockets) peer.close();

@@ -35,6 +35,21 @@ test('Bark keeps its token path and notification body', async (t) => {
   const [url, options] = fetch.mock.calls[0].arguments;
   assert.equal(url, 'https://api.day.app/fixture%2Fkey');
   assert.deepEqual(JSON.parse(options.body), { title: `需要处理 · ${event.sessionTitle}`, body: event.summary, url: clickUrl });
+  await sendPush({ provider: 'bark', token: 'fixture/key', messageTemplate: '提醒：{{sessionTitle}}' }, event);
+  assert.equal(JSON.parse(fetch.mock.calls[1].arguments[1].body).body, `提醒：${event.sessionTitle}`);
+});
+
+test('a text template can populate a Webhook without changing existing JSON templates', async (t) => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 204 }));
+  const messageTemplate = '通知｜{{type}} · {{sessionTitle}}\n{{summary}}\n{{hostName}} / {{time}} / {{eventType}} / {{result}} / {{sessionId}}';
+  const completed = { ...event, type: 'round-finished', result: 'completed', time: '2026-12-22T04:12:00.000Z', sessionId: 'fixture-session' };
+  const message = `通知｜轮次完成 · ${event.sessionTitle}\n${event.summary}\n${event.hostName} / ${completed.time} / round-finished / completed / fixture-session`;
+  await sendPush({ ...webhook, messageTemplate }, completed);
+  assert.deepEqual(JSON.parse(fetch.mock.calls[0].arguments[1].body), { ...completed, message });
+  const bodyTemplate = '{"text":{{message}},"also":"{{message}}","type":{{type}},"original":{{event}}}';
+  assert.doesNotThrow(() => validateWebhookTemplate(bodyTemplate));
+  await sendPush({ ...webhook, messageTemplate, bodyTemplate }, completed);
+  assert.deepEqual(JSON.parse(fetch.mock.calls[1].arguments[1].body), { text: message, also: message, type: '轮次完成', original: completed });
 });
 
 test('DingTalk recognizes only the official HTTPS endpoint and preserves legacy custom JSON', async (t) => {

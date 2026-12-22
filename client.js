@@ -5,7 +5,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement;
     const PREFIX = '/_dsh-bridge';
     const SOUND_DEFAULTS = { completed: false, attention: true, error: true };
-    const WEBHOOK_EXAMPLE = '{"title":"{{title}}","message":"{{sessionTitle}}：{{summary}}"}';
+    const WEBHOOK_EXAMPLE = '{"title":"{{title}}","message":"{{message}}"}';
 
     function params() {
       const query = new URLSearchParams(window.location.search);
@@ -203,6 +203,7 @@ window.__ModuleLoader__.load({
       const [testScene, setTestScene] = React.useState('attention');
       const [removeId, setRemoveId] = React.useState('');
       const removeDescription = React.useId();
+      const messageDescription = React.useId();
       const clientView = config.mode === 'client';
       const own = state?.client;
       const saved = own?.delivery || {};
@@ -210,6 +211,9 @@ window.__ModuleLoader__.load({
       const mode = draft.mode ?? (config.browser && saved.mode === 'fallback' ? 'push' : saved.mode) ?? 'ws';
       const provider = draft.provider ?? saved.provider ?? 'bark';
       const external = mode !== 'ws';
+      const defaultMessage = provider === 'bark' ? '{{summary}}' : 'DSH {{title}}\n{{summary}}';
+      const messageTemplate = draft.messageTemplate ?? (provider === saved.provider ? saved.messageTemplate : '') ?? '';
+      const bodyTemplate = draft.bodyTemplate ?? (provider === saved.provider ? saved.bodyTemplate : '') ?? '';
       const change = (key) => (value) => { setDraft((current) => ({ ...current, [key]: value })); setNotice(null); };
       const modes = [['ws', t(config.browser ? 'off' : 'realtime')], ['push', t('push')], ...(config.browser ? [] : [['fallback', t('fallback')]])];
       const modeLabel = (delivery, browser) => delivery === 'push' ? t('push') : delivery === 'fallback' ? t('fallback') : t(browser ? 'off' : 'realtime');
@@ -246,8 +250,9 @@ window.__ModuleLoader__.load({
         if (external && endpoint) delivery.endpoint = endpoint;
         if (external && token && provider !== 'webhook') delivery.token = token;
         if (external && provider === 'dingtalk' && draft.clearSecret) delivery.token = '';
+        if (external && draft.messageTemplate !== undefined) delivery.messageTemplate = draft.messageTemplate;
         if (external && provider === 'webhook' && draft.bodyTemplate !== undefined) delivery.bodyTemplate = draft.bodyTemplate;
-        action('delivery', '/delivery', { clientId: config.clientId, delivery }, t('deliverySaved'), (value) => {
+        return action('delivery', '/delivery', { clientId: config.clientId, delivery }, t('deliverySaved'), (value) => {
           setState((current) => ({ ...current, client: { ...current.client, delivery: value.delivery } }));
           setDraft({});
         });
@@ -279,8 +284,15 @@ window.__ModuleLoader__.load({
               provider !== 'webhook' && field(t(provider === 'bark' ? 'token' : 'dingtalkSecret'), input(draft.token || '', change('token'), { type: 'password', maxLength: 4096, disabled: !!draft.clearSecret, placeholder: provider === saved.provider && saved.hasToken ? t('configured') : undefined, autoComplete: 'new-password' })),
               provider === 'dingtalk' && muted(t('dingtalkHelp')),
               provider === 'dingtalk' && provider === saved.provider && saved.hasToken && h('label', { className: 'dsh-bridge-check' }, h('input', { type: 'checkbox', checked: !!draft.clearSecret, onChange: (event) => change('clearSecret')(event.target.checked) }), t('clearSecret')),
+              field(t('messageTemplate'), h('textarea', {
+                rows: 3, maxLength: 4096, placeholder: defaultMessage, value: messageTemplate,
+                onChange: (event) => change('messageTemplate')(event.target.value), 'aria-describedby': messageDescription,
+              })),
+              button(t('fillDefaultMessage'), () => change('messageTemplate')(defaultMessage), !!busy),
+              h('p', { className: 'dsh-bridge-muted', id: messageDescription }, t('messageTemplateHelp')),
               provider === 'webhook' && h(React.Fragment, null,
-                field(t('template'), h('textarea', { rows: 3, maxLength: 16384, placeholder: WEBHOOK_EXAMPLE, value: draft.bodyTemplate ?? (provider === saved.provider ? saved.bodyTemplate : '') ?? '', onChange: (event) => change('bodyTemplate')(event.target.value) })),
+                field(t('template'), h('textarea', { rows: 3, maxLength: 16384, placeholder: WEBHOOK_EXAMPLE, value: bodyTemplate, onChange: (event) => change('bodyTemplate')(event.target.value) })),
+                messageTemplate.trim() && bodyTemplate.trim() && !bodyTemplate.includes('{{message}}') && status(t('messageNotUsed')),
                 muted(t('templateHelp')), h('code', null, WEBHOOK_EXAMPLE),
                 button(t('templateExample'), () => change('bodyTemplate')(WEBHOOK_EXAMPLE), !!busy)),
               muted(t('keepCredentials')))),
@@ -322,8 +334,10 @@ window.__ModuleLoader__.load({
     const translations = {
       en: {
         systemSound: 'System notification sounds', silent: 'Silent', systemDefault: 'System default sound', completed: 'Completed', attention: 'Awaiting your input', error: 'Error or interruption', testScene: 'Test scenario', soundHelp: 'Settings apply to this device on this Host. To test changes, save first. Your OS notification settings still apply.',
-        dingtalk: 'DingTalk robot', dingtalkSecret: 'Signing secret (optional)', clearSecret: 'Remove saved signing secret', dingtalkHelp: 'Paste the full robot Webhook URL. Fill in the signing secret only if the robot requires signing. Keyword security can use DSH.',
-        templateHelp: 'Leave blank to send the full event as JSON. Write a JSON object or array. Supported placeholders: {{title}}, {{summary}}, {{sessionTitle}}, {{hostName}}; use {{event}} without quotes to insert the complete event object.', templateExample: 'Use this example',
+        dingtalk: 'DingTalk robot', dingtalkSecret: 'Signing secret (optional)', clearSecret: 'Remove saved signing secret', dingtalkHelp: 'Paste the full robot Webhook URL. Fill in the signing secret only if the robot requires signing. The default message includes DSH. If the robot requires another keyword, such as 通知, type that word directly into the message template.',
+        messageTemplate: 'Message template (plain text, optional)', fillDefaultMessage: 'Insert default message', messageTemplateHelp: 'For DingTalk and Bark, leave blank to use the default shown above. {{type}} is the notification status, and {{title}} includes the status and session title. Other placeholders: {{sessionTitle}}, {{summary}}, {{hostName}}, {{time}}, {{eventType}}, {{result}}, {{sessionId}}. Fields not present in an event may be empty.',
+        templateHelp: 'Without a JSON template, generic Webhooks send the unchanged event, plus a message field only when the text template is set. A custom JSON object or array replaces the entire request body; it can use all text placeholders, {{message}} for the rendered text, or unquoted {{event}} for the original event.', templateExample: 'Use this example',
+        messageNotUsed: 'The JSON template does not use the message text. Add {{message}} to the JSON template, or clear the JSON template to use the default request body.',
         removeClient: 'Remove client', removeConfirm: 'Delete this client’s Host registration, notification settings, and pending notifications? This does not revoke access. If it stays active, it may register again with defaults.', confirmRemove: 'Confirm removal', removing: 'Removing…', cancel: 'Cancel', removeDone: 'Client registration removed. Active clients may register again automatically.', localAdminOnly: 'Removing clients requires local operator access from the Host’s DSH page.',
         title: 'Bridge management', host: 'Host', browser: 'Browser client', tauri: 'Tauri client',
         hostHelp: 'Manage this host and review clients that have connected.',
@@ -335,7 +349,7 @@ window.__ModuleLoader__.load({
         loading: 'Loading bridge status…', joining: 'Waiting for the host to register this client…',
         noIdentity: 'Device identity is unavailable. Allow site storage for this address and reload, or reopen the host in the Tauri app.',
         notifications: 'Notifications', deliveryMode: 'Delivery', provider: 'Provider', endpoint: 'Endpoint URL',
-        token: 'Bark key', template: 'Webhook body template (optional)', configured: 'Saved on the host',
+        token: 'Bark key', template: 'Advanced: Webhook body template (JSON, optional)', configured: 'Saved on the host',
         keepCredentials: 'Leave the address or key blank to keep the saved value when using the same provider.',
         httpWarning: 'This page uses unencrypted HTTP. Prefer HTTPS before entering an endpoint or key.',
         off: 'Off', realtime: 'In-app via WebSocket', push: 'External push', pushHelp: 'Sends to the selected service even while you are viewing the conversation.', fallback: 'External push when disconnected',
@@ -344,8 +358,10 @@ window.__ModuleLoader__.load({
       },
       zh: {
         systemSound: '系统通知声音', silent: '静音', systemDefault: '系统默认提示音', completed: '本轮完成', attention: '等待你处理', error: '出错或中断', testScene: '测试场景', soundHelp: '只影响本设备在此主机上的系统通知。修改后请先保存再测试；是否播放仍受系统设置控制。',
-        dingtalk: '钉钉群机器人', dingtalkSecret: '加签密钥（可选）', clearSecret: '移除已保存的加签密钥', dingtalkHelp: '粘贴机器人的完整 Webhook 地址；仅在机器人开启「加签」时填写密钥。若使用自定义关键词，可设置为 DSH。',
-        templateHelp: '留空发送完整事件 JSON。可填写 JSON 对象或数组，支持 {{title}}、{{summary}}、{{sessionTitle}}、{{hostName}}；不加引号的 {{event}} 会插入完整事件对象。', templateExample: '使用此示例',
+        dingtalk: '钉钉群机器人', dingtalkSecret: '加签密钥（可选）', clearSecret: '移除已保存的加签密钥', dingtalkHelp: '粘贴机器人的完整 Webhook 地址；仅在机器人开启「加签」时填写密钥。默认正文包含 DSH；如果机器人要求其他关键词（如「通知」），请直接把那个词写进正文模板。',
+        messageTemplate: '消息正文模板（纯文本，可选）', fillDefaultMessage: '填入默认正文', messageTemplateHelp: '钉钉和 Bark 在正文模板留空时使用上面显示的默认格式。{{type}} 为通知类型（轮次完成／需要处理／轮次未完成），{{title}} 包含类型和会话标题。还可用 {{sessionTitle}}、{{summary}}、{{hostName}}、{{time}}、{{eventType}}、{{result}}、{{sessionId}}；事件中没有的字段可能为空。',
+        templateHelp: '不填写 JSON 模板时，通用 Webhook 发送原始事件；填写正文模板才额外添加 message 字段。自定义 JSON 对象或数组会替换整个请求体，可以用正文占位符、用 {{message}} 引入展开后的正文，或用不加引号的 {{event}} 引入原始事件。', templateExample: '使用此示例',
+        messageNotUsed: '当前 JSON 模板不会发送上面的正文。请在 JSON 模板中加入 {{message}}，或清空 JSON 模板以使用默认请求体。',
         removeClient: '移除客户端', removeConfirm: '删除此客户端在主机上的登记、通知设置和待投递通知？此操作不会撤销访问授权，仍在线的客户端可能会以默认设置重新登记。', confirmRemove: '确认移除', removing: '正在移除…', cancel: '取消', removeDone: '已移除客户端记录；仍在线时可能会自动重新登记。', localAdminOnly: '只有在主机本机打开 DSH 的操作者才能移除客户端。',
         title: '桥接管理', host: '主机', browser: '浏览器客户端', tauri: 'Tauri 客户端',
         hostHelp: '管理当前主机，并查看已连接过的客户端。',
@@ -357,7 +373,7 @@ window.__ModuleLoader__.load({
         loading: '正在读取桥接状态…', joining: '正在等待主机登记此客户端…',
         noIdentity: '无法读取设备身份。请允许此地址保存站点数据并刷新，或从 Tauri 外壳重新打开主机。',
         notifications: '通知设置', deliveryMode: '投递方式', provider: '推送服务', endpoint: '服务地址',
-        token: 'Bark 密钥', template: 'Webhook 请求体模板（可选）', configured: '已保存在主机',
+        token: 'Bark 密钥', template: '高级：Webhook 请求体模板（JSON，可选）', configured: '已保存在主机',
         keepCredentials: '使用同一推送服务时，地址和密钥留空会保留已保存的值。',
         httpWarning: '当前使用未加密的 HTTP。建议改用 HTTPS 后再填写服务地址或密钥。',
         off: '关闭桥接通知', realtime: '应用内通知（WebSocket）', push: '外部推送', pushHelp: '即使当前正在查看该会话，也会推送到所选服务。', fallback: '应用断开时使用外部推送',

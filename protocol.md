@@ -31,6 +31,8 @@ Host 返回：`welcome(...discover, hostTime, clientName)`。
 
 原生投递包含 `sessionTitle`、`summary` 和布尔字段 `sound`。`sound` 由设备在此 Host 的 `delivery.sounds` 决定：`completed` 默认静音、`attention` 和 `error` 默认请求系统提示音。不影响外部推送。
 
+外推配置可保存 `delivery.messageTemplate`（可选普通文本，最多 4096 字符，传空字符串恢复默认）。测试通知和真实事件共用正文展开。钉钉将展开结果写入 `text.content`，Bark 写入 `body`；通用 Webhook 可在 JSON 模板中用 `{{message}}` 引用，或在没配置 JSON 模板时将自定义正文随原始事件的 `message` 字段发送。不配置正文或 JSON 模板的通用 Webhook 仍接收原始事件。
+
 `aborted` 不生成最终通知。WS 路由短时重放窗口为 30 秒；push 路由不与 WS 双发。
 
 显式 `push` 模式即使当前会话在前台也发送外部推送；`ws` 和 `fallback` 模式仍抑制正在前台查看同一会话时的通知。逻辑 Round 由首次认领的设备独占，后续 queue/steer 不改变其归属；只有 Agent 的队列真正空闲后才发送一次最终通知，不在单个 `turn/end` 时提前投递。

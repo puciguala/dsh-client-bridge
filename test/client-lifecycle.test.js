@@ -52,8 +52,10 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
     URL, URLSearchParams, AbortSignal, crypto: webcrypto, localStorage, location: new URL(url), __DSH_SHELL__: native,
     fetch: async (path, init) => {
       const action = init.headers?.['x-dsh-bridge-action'];
-      requests.push({ path, body: JSON.parse(init.body), ...(action && { action }) });
-      return { ok: true, json: async () => ({ ok: true }) };
+      const body = JSON.parse(init.body);
+      requests.push({ path, body, ...(action && { action }) });
+      const saved = path === '/_dsh-bridge/delivery' && { delivery: { ...states.get(0).client.delivery, ...body.delivery } };
+      return { ok: true, json: async () => ({ ok: true, ...saved }) };
     },
     document: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false }),
     addEventListener: events.addEventListener.bind(events),
@@ -64,17 +66,19 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
   scope.window = scope;
   runInNewContext(source, scope);
   assert.deepEqual(registrations, native ? [] : ['settings.section']);
-  return { requests, timers, events, buttons(delivery, state) {
+  return { requests, timers, events, controls(type, delivery, state) {
     hook = 0;
     if (state) states.set(0, state);
     else if (delivery) states.set(0, { host: { hostName: 'Host' }, client: { clientName: 'Client', delivery } });
     const panel = render();
-    function buttons(node) {
-      if (Array.isArray(node)) return node.flatMap(buttons);
-      if (node?.type === 'button') return [[node.children[0], node.props]];
-      return node?.children ? buttons(node.children) : [];
+    function controls(node) {
+      if (Array.isArray(node)) return node.flatMap(controls);
+      if (node?.type === type) return [node];
+      return node?.children ? controls(node.children) : [];
     }
-    return Object.fromEntries(buttons(panel.type(panel.props)));
+    return controls(panel.type(panel.props));
+  }, buttons(delivery, state) {
+    return Object.fromEntries(this.controls('button', delivery, state).map(({ children, props }) => [children[0], props]));
   }, identify(clientId) {
     scope.__DSH_CLIENT_ID__ = clientId;
     scope.__DSH_CLIENT_MODE__ = 'client';
@@ -119,12 +123,43 @@ const tauri = start(`${http}/?dshClientId=tauri-1&dshClientMode=client`);
 assert.equal(tauri.requests[0].body.clientId, 'tauri-1');
 const nativeTests = tauri.buttons({ mode: 'ws' });
 assert.equal(nativeTests['测试应用内通知'].disabled, false);
+assert.equal(tauri.controls('textarea').length, 0);
 await nativeTests['测试应用内通知'].onClick();
 assert.deepEqual(tauri.requests.at(-1), { path: '/_dsh-bridge/test-notification', body: { clientId: 'tauri-1', channel: 'ws', scene: 'attention' } });
 const externalTests = tauri.buttons({ mode: 'push', provider: 'dingtalk', endpointLabel: 'https://oapi.dingtalk.com/••••' });
 assert.ok(externalTests['测试外部推送']);
 assert.equal(externalTests['测试应用内通知'], undefined);
 tauri.stop();
+for (const provider of ['dingtalk', 'webhook']) {
+  const settings = start(http);
+  const originalBody = '{"text":"{{summary}}"}';
+  const delivery = { mode: 'push', provider, endpointLabel: 'https://example.test', messageTemplate: '原正文 {{summary}}', ...(provider === 'webhook' && { bodyTemplate: originalBody }) };
+  const field = (name, initial) => settings.controls('label', initial).find(({ children }) => children[0] === name).children[1].props;
+  const message = (initial) => field('消息正文模板（纯文本，可选）', initial);
+  const template = '通知 {{type}}\n{{sessionTitle}} {{summary}}';
+  assert.equal(message(delivery).value, delivery.messageTemplate);
+  assert.equal(message().placeholder, 'DSH {{title}}\n{{summary}}');
+  assert.equal(message().maxLength, 4096);
+  const warnsAboutJson = () => settings.controls('p').some(({ props, children }) => props?.role === 'status' && children[0].startsWith('当前 JSON 模板不会发送'));
+  assert.equal(warnsAboutJson(), provider === 'webhook');
+  settings.buttons()['填入默认正文'].onClick();
+  assert.equal(message().value, message().placeholder);
+  message().onChange({ target: { value: template } });
+  assert.equal(settings.buttons()['测试外部推送'].disabled, true);
+  await settings.buttons()['保存通知设置'].onClick();
+  assert.deepEqual(settings.requests.at(-1), { path: '/_dsh-bridge/delivery', body: { clientId: id, delivery: { mode: 'push', provider, messageTemplate: template } } });
+  assert.equal(message().value, template);
+  assert.equal(settings.buttons()['测试外部推送'].disabled, false);
+  await settings.buttons()['测试外部推送'].onClick();
+  assert.deepEqual(settings.requests.at(-1), { path: '/_dsh-bridge/test-notification', body: { clientId: id } });
+  message().onChange({ target: { value: '' } });
+  await settings.buttons()['保存通知设置'].onClick();
+  assert.deepEqual(settings.requests.at(-1), { path: '/_dsh-bridge/delivery', body: { clientId: id, delivery: { mode: 'push', provider, messageTemplate: '' } } });
+  assert.equal(message().value, '');
+  assert.equal(warnsAboutJson(), false);
+  if (provider === 'webhook') assert.equal(field('高级：Webhook 请求体模板（JSON，可选）').value, originalBody);
+  settings.stop();
+}
 for (const origin of [http, 'http://100.98.236.52:3081']) {
   // DSH authentication redirects to / without preserving the original URL parameters.
   const paired = start(`${origin}/`, undefined, null, true);

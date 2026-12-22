@@ -36,8 +36,23 @@ function renderTemplate(template, values) {
   } catch { throw new Error(templateError); }
 }
 
+function messageValues(event) {
+  const type = event.type === 'needs-attention' ? '需要处理' : event.result && event.result !== 'completed' ? '轮次未完成' : '轮次完成';
+  return {
+    type,
+    title: `${type} · ${event.sessionTitle || event.hostName || 'DSH'}`,
+    summary: String(event.summary || event.sessionTitle || 'DSH 事件'),
+    sessionTitle: String(event.sessionTitle ?? ''),
+    hostName: String(event.hostName ?? ''),
+    time: String(event.time ?? ''),
+    eventType: String(event.type ?? ''),
+    result: String(event.result ?? ''),
+    sessionId: String(event.sessionId ?? ''),
+  };
+}
+
 export function validateWebhookTemplate(template) {
-  if (hasTemplate(template)) renderTemplate(template, { event: {}, summary: 'summary', title: 'title', sessionTitle: 'session title', hostName: 'host name' });
+  if (hasTemplate(template)) renderTemplate(template, { ...messageValues({}), message: 'message', event: {} });
 }
 
 function signedDingTalkUrl(endpoint, secret) {
@@ -95,15 +110,16 @@ async function postPush(label, endpoint, headers, body, signal, dingTalk = false
 
 export async function sendPush(delivery, event, signal) {
   const provider = delivery?.provider || 'webhook';
-  const status = event.type === 'needs-attention' ? '需要处理' : event.result && event.result !== 'completed' ? '轮次未完成' : '轮次完成';
-  const title = `${status} · ${event.sessionTitle || event.hostName || 'DSH'}`;
-  const summary = event.summary || event.sessionTitle || 'DSH 事件';
+  const values = messageValues(event);
+  const template = typeof delivery?.messageTemplate === 'string' && delivery.messageTemplate.trim() ? delivery.messageTemplate : '';
+  const text = template.replace(placeholder, (token, key) => Object.hasOwn(values, key) ? values[key] : token);
+  const message = text.trim() ? text : provider === 'bark' ? values.summary : `DSH ${values.title}\n${values.summary}`;
   const jsonHeaders = { 'content-type': 'application/json' };
   if (provider === 'bark') {
     const endpoint = String(delivery.endpoint || 'https://api.day.app').replace(/\/$/, '');
     if (!delivery.token) throw new Error('Bark token is empty');
     const url = `${endpoint}/${encodeURIComponent(delivery.token)}`;
-    await postPush('Bark', url, jsonHeaders, JSON.stringify({ title, body: summary, url: event.clickUrl || undefined }), signal);
+    await postPush('Bark', url, jsonHeaders, JSON.stringify({ title: values.title, body: message, url: event.clickUrl || undefined }), signal);
     return { ok: true, provider };
   }
   const endpoint = String(delivery?.endpoint || '');
@@ -112,8 +128,8 @@ export async function sendPush(delivery, event, signal) {
   if (!endpoint) throw new Error('Webhook endpoint is empty');
   const custom = provider !== 'dingtalk' && hasTemplate(delivery.bodyTemplate);
   const body = custom
-    ? renderTemplate(delivery.bodyTemplate, { event, title, summary: String(summary), sessionTitle: String(event.sessionTitle ?? ''), hostName: String(event.hostName ?? '') })
-    : JSON.stringify(dingTalk ? { msgtype: 'text', text: { content: `DSH ${title}\n${summary}` } } : event);
+    ? renderTemplate(delivery.bodyTemplate, { ...values, message, event })
+    : JSON.stringify(dingTalk ? { msgtype: 'text', text: { content: message } } : template ? { ...event, message } : event);
   // Only the explicit provider opts in to signing; old Webhook settings can retain a stale Bark token.
   const url = provider === 'dingtalk' && delivery.token ? signedDingTalkUrl(endpoint, delivery.token) : endpoint;
   const headers = dingTalk && !custom ? jsonHeaders : { ...jsonHeaders, ...delivery.headers };

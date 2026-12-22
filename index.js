@@ -100,7 +100,11 @@ export function apply(ctx, config = {}) {
     activity.set(clientId, active);
   }
 
-  function publicClient(client) {
+  function editableDelivery(client) {
+    return { ...publicDelivery(client.delivery), messageTemplate: client.delivery?.messageTemplate || '' };
+  }
+
+  function publicClient(client, own = false) {
     const active = activity.get(client.clientId);
     return {
       clientId: client.clientId,
@@ -109,7 +113,7 @@ export function apply(ctx, config = {}) {
       appVersion: client.appVersion,
       lastSeen: active?.lastSeen ?? null,
       presence: active?.presence && Date.now() - active.presence.receivedAt <= presenceTtlMs ? active.presence : null,
-      delivery: publicDelivery(client.delivery),
+      delivery: own ? editableDelivery(client) : publicDelivery(client.delivery),
       lastDelivery: client.lastDelivery,
     };
   }
@@ -119,8 +123,8 @@ export function apply(ctx, config = {}) {
       protocolVersion: PROTOCOL_VERSION,
       host: discovery(),
       canManageClients,
-      client: clientId && Object.hasOwn(state.clients, clientId) ? publicClient(state.clients[clientId]) : null,
-      clients: Object.values(state.clients).map(publicClient),
+      client: clientId && Object.hasOwn(state.clients, clientId) ? publicClient(state.clients[clientId], true) : null,
+      clients: Object.values(state.clients).map((client) => publicClient(client)),
     };
   }
 
@@ -338,6 +342,9 @@ export function apply(ctx, config = {}) {
     const mode = ['ws', 'push', 'fallback'].includes(input.mode) ? input.mode : 'ws';
     const provider = ['bark', 'webhook', 'dingtalk'].includes(input.provider) ? input.provider : client.delivery?.provider || 'bark';
     const previous = client.delivery?.provider === provider ? client.delivery : defaultDelivery();
+    if (input.messageTemplate !== undefined && (typeof input.messageTemplate !== 'string' || input.messageTemplate.length > 4096)) {
+      throw new Error('通知正文模板必须是 4096 字符以内的文本');
+    }
     const delivery = {
       ...previous,
       mode,
@@ -346,6 +353,7 @@ export function apply(ctx, config = {}) {
       token: typeof input.token === 'string' ? input.token.trim() : previous.token || '',
       chatId: typeof input.chatId === 'string' ? input.chatId.slice(0, 256) : previous.chatId,
       headers: sanitizeHeaders(input.headers || previous.headers),
+      messageTemplate: input.messageTemplate ?? previous.messageTemplate ?? '',
       bodyTemplate: typeof input.bodyTemplate === 'string' ? input.bodyTemplate : previous.bodyTemplate || '',
       sounds: notificationSounds(input.sounds, notificationSounds(client.delivery?.sounds)),
     };
@@ -410,7 +418,7 @@ export function apply(ctx, config = {}) {
         if (Object.hasOwn(state.clients, clientId)) touchClient(clientId, body);
         return json(response, 200, { ok: true });
       }
-      if (suffix === '/delivery') { const client = updateDelivery(body.clientId, body.delivery || body); return json(response, 200, { ok: true, delivery: publicDelivery(client.delivery) }); }
+      if (suffix === '/delivery') { const client = updateDelivery(body.clientId, body.delivery || body); return json(response, 200, { ok: true, delivery: editableDelivery(client) }); }
       if (suffix === '/ack') { acknowledge(body.clientId, body.eventId); return json(response, 200, { ok: true }); }
       if (suffix === '/host/name') {
         if (typeof body.hostName !== 'string' || !body.hostName.trim()) throw new Error('hostName is required');
@@ -424,7 +432,7 @@ export function apply(ctx, config = {}) {
         if (!client) return json(response, 404, { ok: false, error: '当前设备尚未登记' });
         if (typeof body.clientName !== 'string' || !body.clientName.trim()) throw new Error('clientName is required');
         renameClient(client, body.clientName, state.hostId);
-        return json(response, 200, { ok: true, client: publicClient(client) });
+        return json(response, 200, { ok: true, client: publicClient(client, true) });
       }
       if (suffix === '/test-notification') {
         if (!validClientId(body.clientId)) throw new Error('invalid clientId');
