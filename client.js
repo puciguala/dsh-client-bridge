@@ -38,18 +38,41 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function installNativeSession(config, ctx) {
-      if (!config.nativeSessionId || typeof ctx.inject !== 'function') return () => {};
+    function installNativeSession(config, ctx, watchPresence) {
+      if (config.mode !== 'client' || config.browser || !config.clientId || typeof ctx.inject !== 'function') return () => {};
       let disposed = false;
       let stopWatching = () => {};
       let stopInjection = () => {};
-      const stop = () => { disposed = true; stopWatching(); stopInjection(); };
+      let stopPresence = () => {};
+      let workspace;
+      let pending;
+      const openHere = (sessionId) => {
+        if (disposed || typeof sessionId !== 'string' || !sessionId || sessionId.length > 128) return false;
+        stopWatching();
+        if (!workspace) { pending = sessionId; return true; }
+        try { workspace.openSession(sessionId); return true; } catch { return false; }
+      };
+      if (window.__DSH_SHELL__) window.__DSH_BRIDGE_OPEN_SESSION__ = openHere;
+      const stop = () => {
+        disposed = true;
+        stopWatching();
+        stopPresence();
+        stopInjection();
+        if (window.__DSH_BRIDGE_OPEN_SESSION__ === openHere) delete window.__DSH_BRIDGE_OPEN_SESSION__;
+      };
       try {
         const injection = ctx.inject(['uiWorkspace'], (scope) => {
           if (disposed) return;
-          const workspace = scope?.uiWorkspace || scope?.get?.('uiWorkspace');
-          if (!workspace || typeof workspace.openSession !== 'function') return;
-          const expected = String(config.nativeSessionId);
+          const service = scope?.uiWorkspace || scope?.get?.('uiWorkspace');
+          if (typeof service?.openSession !== 'function') return;
+          workspace = service;
+          stopPresence();
+          stopPresence = watchPresence(workspace.selection);
+          const next = pending;
+          pending = undefined;
+          if (next) { openHere(next); return; }
+          const expected = config.nativeSessionId;
+          if (!expected || expected.length > 128) return;
           const current = () => {
             try {
               const snapshot = workspace.selection?.getSnapshot?.();
@@ -127,20 +150,30 @@ window.__ModuleLoader__.load({
     }
 
     const styles = `
-      .dsh-bridge { display:grid; gap:16px; overflow-wrap:anywhere; color:var(--dsw-alias-label-primary); }
+      .dsh-bridge { --dsh-bridge-control-height:36px; --dsh-bridge-control-font:14px; display:grid; gap:16px; overflow-wrap:anywhere; color:var(--dsw-alias-label-primary); }
+      @media (pointer:coarse) {
+        .dsh-bridge { --dsh-bridge-control-height:44px; --dsh-bridge-control-font:16px; }
+      }
       .dsh-bridge h2, .dsh-bridge h3, .dsh-bridge p { margin:0; }
       .dsh-bridge h2 { font-size:22px; font-weight:650; }
       .dsh-bridge h3 { font-size:14px; font-weight:650; }
-      .dsh-bridge-card { display:grid; gap:12px; min-width:0; padding:16px; border:1px solid var(--dsw-alias-border-l1); border-radius:12px; background:var(--dsw-alias-bg-layer-1); }
+      .dsh-bridge-card { display:grid; gap:16px; min-width:0; padding:16px; border:1px solid var(--dsw-alias-border-l1); border-radius:12px; background:var(--dsw-alias-bg-layer-1); }
       .dsh-bridge-line { display:flex; flex-wrap:wrap; align-items:center; gap:8px 12px; }
       .dsh-bridge-title { justify-content:space-between; }
       .dsh-bridge-badge, .dsh-bridge-id { padding:3px 8px; border-radius:7px; background:var(--dsw-alias-bg-layer-2); font-size:12px; }
       .dsh-bridge-muted { color:var(--dsw-alias-label-secondary); font-size:12px; line-height:1.5; }
-      .dsh-bridge-field { display:grid; flex:1 1 200px; min-width:0; gap:5px; font-size:13px; }
-      .dsh-bridge-field :is(input, select, textarea), .dsh-bridge button { box-sizing:border-box; min-height:34px; padding:6px 10px; border:1px solid var(--dsw-alias-border-l2); border-radius:7px; font:inherit; color:inherit; background:var(--dsw-alias-bg-base); }
+      .dsh-bridge-group { display:grid; gap:12px; min-inline-size:0; margin:0; padding:0; border:0; }
+      .dsh-bridge-group legend { margin-block-end:8px; padding:0; font-size:14px; font-weight:650; }
+      .dsh-bridge-field { display:grid; flex:1 1 200px; min-width:0; gap:6px; font-size:13px; }
+      .dsh-bridge-field :is(input, select, textarea), .dsh-bridge button { box-sizing:border-box; min-height:var(--dsh-bridge-control-height); margin:0; padding:6px 12px; border:1px solid var(--dsw-alias-border-l2); border-radius:8px; font:inherit; font-size:var(--dsh-bridge-control-font); line-height:22px; color:inherit; background:var(--dsw-alias-bg-base); }
       .dsh-bridge-field :is(input, select, textarea) { width:100%; min-width:0; }
+      .dsh-bridge-field :is(input, select) { height:var(--dsh-bridge-control-height); }
       .dsh-bridge-field textarea { resize:vertical; }
-      .dsh-bridge button { cursor:pointer; font-size:13px; }
+      .dsh-bridge-check { display:flex; align-items:center; gap:8px; min-height:var(--dsh-bridge-control-height); font-size:13px; }
+      .dsh-bridge-check input { flex:none; width:16px; height:16px; margin:0; accent-color:var(--dsw-alias-brand-primary); }
+      .dsh-bridge :is(input, select, textarea, button):focus-visible { outline:2px solid var(--dsw-alias-brand-primary); outline-offset:2px; }
+      .dsh-bridge button { max-width:100%; cursor:pointer; }
+      .dsh-bridge-group button { justify-self:start; }
       .dsh-bridge button:disabled { cursor:default; opacity:.6; }
       .dsh-bridge button[data-primary] { color:var(--dsw-alias-brand-primary); border-color:var(--dsw-alias-brand-primary); }
       .dsh-bridge-actions { align-items:end; }
@@ -238,20 +271,21 @@ window.__ModuleLoader__.load({
           muted(`${t('connectedTo')} ${state.host.hostName}`), nameCard,
           card(t('notifications'),
             config.insecure && muted(t('httpWarning')),
-            h('fieldset', { disabled: !!busy, style: { display: 'grid', gap: 10, minWidth: 0, margin: 0, padding: 0, border: 0 }, 'aria-label': t('notifications') },
+            h('fieldset', { disabled: !!busy, className: 'dsh-bridge-group', 'aria-label': t('notifications') },
             field(t('deliveryMode'), select(mode, change('mode'), modes)),
             external && h(React.Fragment, null,
               field(t('provider'), select(provider, (value) => { setDraft(({ sounds, mode }) => ({ mode, sounds, provider: value })); setNotice(null); }, [['bark', 'Bark'], ['dingtalk', t('dingtalk')], ['webhook', 'Webhook']])),
               field(t('endpoint'), input(draft.endpoint || '', change('endpoint'), { type: 'url', maxLength: 2048, placeholder: provider === saved.provider && saved.endpointLabel || 'https://…', autoComplete: 'off' })),
               provider !== 'webhook' && field(t(provider === 'bark' ? 'token' : 'dingtalkSecret'), input(draft.token || '', change('token'), { type: 'password', maxLength: 4096, disabled: !!draft.clearSecret, placeholder: provider === saved.provider && saved.hasToken ? t('configured') : undefined, autoComplete: 'new-password' })),
               provider === 'dingtalk' && muted(t('dingtalkHelp')),
-              provider === 'dingtalk' && provider === saved.provider && saved.hasToken && h('label', null, h('input', { type: 'checkbox', checked: !!draft.clearSecret, onChange: (event) => change('clearSecret')(event.target.checked) }), ' ', t('clearSecret')),
+              provider === 'dingtalk' && provider === saved.provider && saved.hasToken && h('label', { className: 'dsh-bridge-check' }, h('input', { type: 'checkbox', checked: !!draft.clearSecret, onChange: (event) => change('clearSecret')(event.target.checked) }), t('clearSecret')),
               provider === 'webhook' && h(React.Fragment, null,
                 field(t('template'), h('textarea', { rows: 3, maxLength: 16384, placeholder: WEBHOOK_EXAMPLE, value: draft.bodyTemplate ?? (provider === saved.provider ? saved.bodyTemplate : '') ?? '', onChange: (event) => change('bodyTemplate')(event.target.value) })),
                 muted(t('templateHelp')), h('code', null, WEBHOOK_EXAMPLE),
                 button(t('templateExample'), () => change('bodyTemplate')(WEBHOOK_EXAMPLE), !!busy)),
               muted(t('keepCredentials')))),
-            !config.browser && mode !== 'push' && h('fieldset', { disabled: !!busy },
+            mode === 'push' && muted(t('pushHelp')),
+            !config.browser && mode !== 'push' && h('fieldset', { disabled: !!busy, className: 'dsh-bridge-group' },
               h('legend', null, t('systemSound')), muted(t('soundHelp')),
               ...Object.entries(SOUND_DEFAULTS).map(([scene, defaultSound]) => field(t(scene), select((draft.sounds?.[scene] ?? saved.sounds?.[scene] ?? defaultSound) ? 'on' : 'off', (value) => {
                 setDraft((current) => ({ ...current, sounds: { ...current.sounds, [scene]: value === 'on' } }));
@@ -260,7 +294,7 @@ window.__ModuleLoader__.load({
               field(t('testScene'), select(testScene, setTestScene, Object.keys(SOUND_DEFAULTS).map((scene) => [scene, t(scene)])))),
             line([
               button(busy === 'delivery' ? t('saving') : t('saveDelivery'), saveDelivery, !!busy || !Object.keys(draft).length, true),
-              !config.browser && button(busy === 'test-ws' ? t('sending') : t('testWs'), () => action('test-ws', '/test-notification', { clientId: config.clientId, channel: 'ws', scene: testScene }, t('sentWs')), !!busy || !!draft.sounds),
+               !config.browser && mode !== 'push' && button(busy === 'test-ws' ? t('sending') : t('testWs'), () => action('test-ws', '/test-notification', { clientId: config.clientId, channel: 'ws', scene: testScene }, t('sentWs')), !!busy || !!draft.sounds),
               external && button(busy === 'test' ? t('sending') : t('test'), () => action('test', '/test-notification', { clientId: config.clientId }, t('sent')), !!busy || Object.keys(draft).length > 0 || (saved.provider === 'bark' ? !saved.hasToken : !saved.endpointLabel)),
             ]),
             external && muted(t('testHelp')),
@@ -304,7 +338,7 @@ window.__ModuleLoader__.load({
         token: 'Bark key', template: 'Webhook body template (optional)', configured: 'Saved on the host',
         keepCredentials: 'Leave the address or key blank to keep the saved value when using the same provider.',
         httpWarning: 'This page uses unencrypted HTTP. Prefer HTTPS before entering an endpoint or key.',
-        off: 'Off', realtime: 'In-app via WebSocket', push: 'External push', fallback: 'External push when disconnected',
+        off: 'Off', realtime: 'In-app via WebSocket', push: 'External push', pushHelp: 'Sends to the selected service even while you are viewing the conversation.', fallback: 'External push when disconnected',
         saveName: 'Save name', saving: 'Saving…', nameSaved: 'Name saved.', saveDelivery: 'Save notifications', deliverySaved: 'Notification settings saved.',
         invalidDelivery: 'Enter a valid HTTP(S) endpoint for Webhook or a key for Bark.', test: 'Test external push', testWs: 'Test in-app notification', sending: 'Sending…', sent: 'Test push sent.', sentWs: 'Sent to the connected app. Check your system notifications.', testHelp: 'Save your changes before testing external push.',
       },
@@ -326,7 +360,7 @@ window.__ModuleLoader__.load({
         token: 'Bark 密钥', template: 'Webhook 请求体模板（可选）', configured: '已保存在主机',
         keepCredentials: '使用同一推送服务时，地址和密钥留空会保留已保存的值。',
         httpWarning: '当前使用未加密的 HTTP。建议改用 HTTPS 后再填写服务地址或密钥。',
-        off: '关闭桥接通知', realtime: '应用内通知（WebSocket）', push: '外部推送', fallback: '应用断开时使用外部推送',
+        off: '关闭桥接通知', realtime: '应用内通知（WebSocket）', push: '外部推送', pushHelp: '即使当前正在查看该会话，也会推送到所选服务。', fallback: '应用断开时使用外部推送',
         saveName: '保存名称', saving: '保存中…', nameSaved: '名称已保存。', saveDelivery: '保存通知设置', deliverySaved: '通知设置已保存。',
         invalidDelivery: '请填写有效的 HTTP(S) 服务地址（Webhook）或密钥（Bark）。', test: '测试外部推送', testWs: '测试应用内通知', sending: '发送中…', sent: '已发送测试推送。', sentWs: '已发送至已连接的客户端，请查看系统通知。', testHelp: '测试外部推送使用已保存的配置，请先保存更改。',
       },
@@ -335,9 +369,15 @@ window.__ModuleLoader__.load({
     function mount(ctx) {
       const config = params();
       const cleanupClaim = config.clientId ? installPromptClaim(config) : () => {};
+      let currentSession = activeSessionId;
+      const heartbeat = () => fetch(`${PREFIX}/presence`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clientId: config.clientId, foreground: document.visibilityState === 'visible' && document.hasFocus(), visible: document.visibilityState === 'visible', activeSessionId: currentSession() }) }).catch(() => {});
+      const cleanupNativeSession = installNativeSession(config, ctx, (selection) => {
+        if (typeof selection?.getSnapshot !== 'function') return () => {};
+        currentSession = () => selection.getSnapshot()?.sessionId ?? null;
+        return selection.subscribe?.(heartbeat) ?? (() => {});
+      });
       const cleanupPresence = (() => {
         if (!config.clientId) return () => {};
-        const heartbeat = () => fetch(`${PREFIX}/presence`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ clientId: config.clientId, foreground: document.visibilityState === 'visible' && document.hasFocus(), visible: document.visibilityState === 'visible', activeSessionId: activeSessionId() }) }).catch(() => {});
         heartbeat();
         const timer = setInterval(heartbeat, 5000);
         window.addEventListener('focus', heartbeat);
@@ -345,7 +385,6 @@ window.__ModuleLoader__.load({
         document.addEventListener('visibilitychange', heartbeat);
         return () => { clearInterval(timer); window.removeEventListener('focus', heartbeat); window.removeEventListener('blur', heartbeat); document.removeEventListener('visibilitychange', heartbeat); };
       })();
-      const cleanupNativeSession = installNativeSession(config, ctx);
       const id = 'dsh-client-bridge';
       const disposeLocale = ctx.locale.register(id, translations);
       const t = ctx.locale.bind(id);

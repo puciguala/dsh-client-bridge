@@ -15,6 +15,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
   const { Context } = require('@deepseek-ai/cordis');
   const { WebServer } = require('@deepseek-ai/dsh-host-webserver');
   const { scopeTarget } = require('@deepseek-ai/dsh-scope');
+  const { agentEvents } = require('@deepseek-ai/dsh-agent');
   const { installConnection } = require('@deepseek-ai/dsh-client-connection/client');
   const { spec } = require('@deepseek-ai/dsh-api-session-controller/remote').default;
   const tmp = mkdtempSync(join(tmpdir(), 'dsh-bridge-runtime-'));
@@ -32,6 +33,15 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
   let plugin = ctx.plugin({ apply, inject }, config);
   const web = ctx.plugin(WebServer, { host: '127.0.0.1', port: 0, compression: 'none' });
   const sockets = [];
+  const realFetch = globalThis.fetch;
+  const pushes = [];
+  globalThis.fetch = async (input, init) => {
+    const target = new URL(input.url ?? input);
+    if (target.hostname === '127.0.0.1') return realFetch(input, init);
+    assert.equal(target.origin + target.pathname, 'https://oapi.dingtalk.com/robot/send');
+    pushes.push({ token: target.searchParams.get('access_token'), body: JSON.parse(init.body) });
+    return Response.json({ errcode: 0 });
+  };
   try {
     for (let i = 0; i < 100 && !ctx.get('webServer')?.port; i++) await delay(10);
     const url = `${ctx.get('webServer').getOrigin()}/_dsh-bridge`;
@@ -67,7 +77,8 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     };
     socket = await connect();
     const superseded = next('close');
-    socket = await connect();
+    const messages = [];
+    socket = await connect(messages);
     await superseded;
     const renamed = next('message');
     socket.send(JSON.stringify({ type: 'setClientName', clientId: 'another-device', clientName: '我的客户端' }));
@@ -103,8 +114,14 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     assert.equal(testEvent.sound, false);
     assert.equal((await presence(false)).status, 200);
 
-    const agent = { id: sessionId, session: { id: sessionId } };
-    const target = scopeTarget(agent, agent);
+    const agent = { id: sessionId, session: { id: sessionId }, status: 'idle' };
+    const dispatch = agentEvents(ctx, agent);
+    const sessionTarget = scopeTarget(agent.session, agent.session);
+    const append = (type, data) => ctx.emit(sessionTarget, 'session/event', agent.session, { type, data });
+    let completeOnAdmission = true;
+    let turn = 0;
+    const endTurn = (kind = 'completed') => append('turn/end', { turn: ++turn, reason: { kind } });
+    const idle = () => { agent.status = 'idle'; dispatch.emit('agent/status', { status: 'idle' }); };
     const endpoint = 'session/prompt';
     const wire = spec.methods[endpoint].parameters[0].name;
     const page = {
@@ -115,12 +132,15 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
       async fetch(path, init) {
         if (path !== `api/${endpoint}`) return fetch(new URL(path, page.location), { ...init, headers });
         const frame = JSON.parse(init.body);
-        assert.notEqual(frame.rpcId, requestId);
         const { requestId: admittedId } = frame.payload.args[wire];
+        assert.notEqual(frame.rpcId, admittedId);
         // The real Session Controller echoes this argument as source.rpcId on admission.
-        ctx.emit(target, 'agent/inbox/inserted', { agent, message: { source: { kind: 'user', rpcId: admittedId } } });
+        const message = { source: { kind: 'user', rpcId: admittedId } };
+        dispatch.emit('agent/inbox/inserted', { message });
+        agent.status = 'running';
+        append('user/message', message);
         agent.session.liveTitle = '最新会话标题';
-        ctx.emit(target, 'agent/status', { agent, status: 'idle' });
+        if (completeOnAdmission) { endTurn(); idle(); }
         return Response.json({ type: 'server-response', rpcId: frame.rpcId, result: { ok: true, value: { accepted: true } } });
       },
     };
@@ -128,11 +148,45 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), page);
     const client = new Context();
     installConnection(client, { transport: { fetch: (path, init) => page.fetch(path, init) } });
+    const prompt = (id) => client.get('connection').rpc.call('/api', endpoint, { args: { [wire]: { sessionId, requestId: id, mode: 'queue', content: [{ type: 'text', text: 'integration' }] } } });
     const notification = next('message');
-    assert.equal((await client.get('connection').rpc.call('/api', endpoint, { args: { [wire]: { sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: 'integration' }] } } })).ok, true);
+    assert.equal((await prompt(requestId)).ok, true);
     const event = JSON.parse((await notification).data);
     assert.deepEqual([event.type, event.hostId, event.sessionId], ['round-finished', hostId, sessionId]);
     assert.deepEqual([event.sessionTitle, event.summary, event.sound], ['最新会话标题', '本轮已完成，打开会话查看结果。', true]);
+
+    // Same-session presence suppresses in-app delivery, not explicit external push.
+    assert.equal((await presence(true)).status, 200);
+    const wsCount = messages.length;
+    assert.equal((await prompt('visible-ws')).ok, true);
+    await delay(50);
+    assert.equal(messages.length, wsCount);
+    for (const [id, token] of [[clientId, 'fixture-owner'], [browserId, 'fixture-other']]) {
+      assert.equal((await post('/delivery', { clientId: id, delivery: { mode: 'push', provider: 'dingtalk', endpoint: `https://oapi.dingtalk.com/robot/send?access_token=${token}` } })).status, 200);
+    }
+    assert.equal((await post('/test-notification', { clientId })).status, 200);
+    assert.deepEqual(pushes.map((push) => push.token), ['fixture-owner']);
+    completeOnAdmission = false;
+    const release = Promise.withResolvers();
+    agent.whenIdle = () => release.promise;
+    assert.equal((await prompt('push-first')).ok, true);
+    // Another client queues a follow-up while the first turn is still running.
+    const followUp = 'push-second';
+    assert.equal((await post('/claim', { clientId: browserId, sessionId, requestId: followUp })).status, 200);
+    dispatch.emit('agent/inbox/inserted', { message: { source: { kind: 'user', rpcId: followUp } } });
+    endTurn();
+    await delay(300);
+    assert.equal(pushes.length, 1, 'turn/end alone cannot settle a queued logical Round');
+    append('user/message', { source: { kind: 'user', rpcId: followUp } });
+    endTurn();
+    idle();
+    await delay(10);
+    assert.equal(pushes.length, 1, 'settlement waits for the current driver to converge');
+    release.resolve();
+    for (let i = 0; i < 50 && pushes.length < 2; i++) await delay(10);
+    assert.deepEqual(pushes.map((push) => push.token), ['fixture-owner', 'fixture-owner']);
+    assert.match(pushes[1].body.text.content, /DSH 轮次完成 · 最新会话标题/);
+    assert.equal(messages.filter(({ type }) => type === 'round-finished').length, 1, 'explicit push is not duplicated over WS');
 
     const getClient = async (id) => (await (await fetch(`${url}/state?clientId=${id}`, { headers })).json()).client;
     const disk = () => JSON.parse(readFileSync(config.storagePath, 'utf8'));
@@ -202,6 +256,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     plugin = ctx.plugin({ apply, inject }, config);
     assert.equal((await (await discover()).json()).hostId, hostId);
   } finally {
+    globalThis.fetch = realFetch;
     for (const peer of sockets) peer.close();
     await plugin.dispose();
     await web.dispose();

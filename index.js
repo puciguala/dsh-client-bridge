@@ -187,11 +187,13 @@ export function apply(ctx, config = {}) {
   async function route(clientId, event) {
     const client = state.clients[clientId];
     if (!client) return { delivered: false, reason: 'unknown-client' };
+    const mode = client.delivery?.mode || 'ws';
     const presence = activity.get(clientId)?.presence || {};
-    if (Date.now() - (presence.receivedAt || 0) <= presenceTtlMs && presence.foreground && presence.visible && presence.activeSessionId === event.sessionId) {
+    // Explicit push is independent of the app's visibility. Only the in-app
+    // modes suppress notifications while the user is viewing this conversation.
+    if (mode !== 'push' && Date.now() - (presence.receivedAt || 0) <= presenceTtlMs && presence.foreground && presence.visible && presence.activeSessionId === event.sessionId) {
       return { delivered: false, reason: 'active-session' };
     }
-    const mode = client.delivery?.mode || 'ws';
     if (mode === 'ws' && client.platform === 'browser') return { delivered: false, reason: 'browser-push-disabled' };
     const wsOnline = peers.has(clientId);
     if (mode === 'ws' || mode === 'fallback' && wsOnline) {
@@ -477,16 +479,15 @@ export function apply(ctx, config = {}) {
     tracker.startFromMessage(agent, message);
   }
 
-  async function settleAfterIdle(agent) {
-    try { if (typeof agent?.whenIdle === 'function') await agent.whenIdle(); } catch {}
-    tracker.finish(agent, 'completed');
-  }
-
   function statusChanged(payload) {
-    if (payload?.status === 'idle') void settleAfterIdle(payload?.agent);
+    if (payload?.status === 'idle') {
+      void tracker.finishWhenIdle(payload.agent).catch((error) => {
+        console.warn('[dsh-client-bridge] failed to settle notification round', safeError(error));
+      });
+    }
   }
 
-  function agentError(payload) { tracker.scheduleFinish(payload?.agent, 'error'); }
+  function agentError(payload) { tracker.noteOutcome(payload?.agent, 'error'); }
 
   function sessionEvent(session, event) {
     if (event?.type === 'user/message') {
@@ -495,7 +496,7 @@ export function apply(ctx, config = {}) {
     }
     if (event?.type === 'turn/end') {
       const kind = event.data?.reason?.kind;
-      if (kind && ['completed', 'error', 'max-tokens', 'blocked', 'interrupted', 'aborted'].includes(kind)) tracker.scheduleFinish({ id: session.id, session }, kind);
+      if (kind && ['completed', 'error', 'max-tokens', 'blocked', 'interrupted', 'aborted'].includes(kind)) tracker.noteOutcome({ id: session.id, session }, kind);
     }
   }
 

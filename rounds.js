@@ -26,15 +26,17 @@ function summaryOf(type, { result, interactionType }) {
 }
 
 export function createRoundTracker({ state, save, now = () => Date.now(), getHostName, getSessionTitle, route }) {
-  const scheduled = new Map();
+  const outcomes = new Map();
   const seenInteractions = new Map();
+  const recovered = new Set(Object.values(state.rounds).map((round) => round.roundId));
+  let disposed = false;
   const isCurrent = (round, at = now()) => Date.parse(round.startedAt) > at - MAPPING_TTL_MS;
   const titleOf = (session) => session && (getSessionTitle?.(session) || session.header?.title || session.title || session.summary?.title);
 
   function discardRound(sessionId, round) {
-    clearTimeout(scheduled.get(sessionId)?.timer);
-    scheduled.delete(sessionId);
+    outcomes.delete(round.roundId);
     seenInteractions.delete(round.roundId);
+    recovered.delete(round.roundId);
     delete state.rounds[sessionId];
   }
 
@@ -76,15 +78,17 @@ export function createRoundTracker({ state, save, now = () => Date.now(), getHos
       active.ownerPending = false;
       delete state.pendingClaims[key];
     }
+    let settled = false;
     for (const [roundId, waiting] of Object.entries(state.settledWaiting || {})) {
       if (waiting.deadline > now() && isCurrent(waiting.round) && waiting.round.sessionId === sessionId && waiting.round.firstRequestId === requestId && claimRecord.clientId) {
         const event = buildEvent(waiting.round, 'round-finished', { result: waiting.result });
         delete state.settledWaiting[roundId];
         delete state.pendingClaims[key];
         route(claimRecord.clientId, event);
+        settled = true;
       } else if (waiting.deadline <= now()) delete state.settledWaiting[roundId];
     }
-    save();
+    save(settled);
     return claimRecord;
   }
 
@@ -101,8 +105,21 @@ export function createRoundTracker({ state, save, now = () => Date.now(), getHos
     const pendingClaim = key && state.pendingClaims[key];
     const claimRecord = pendingClaim && pendingClaim.createdAt > now() - CLAIM_TTL_MS ? pendingClaim : undefined;
     if (key) delete state.pendingClaims[key];
-    const existing = activeRound(sessionId);
+    let existing = activeRound(sessionId);
+    const stale = existing && recovered.has(existing.roundId) && agent?.status === 'idle';
+    // Agent.send inserts before waking an idle driver. An old on-disk running
+    // mapping cannot own that driver's new prompt; keep recovered active drivers.
+    if (stale) {
+      discardRound(sessionId, existing);
+      existing = undefined;
+    }
     if (existing) {
+      // The same admitted prompt appears in the live inbox and the durable log.
+      if (requestId && (existing.requestIds ??= []).includes(requestId)) {
+        if (pendingClaim) save();
+        return existing;
+      }
+      if (requestId) existing.requestIds.push(requestId);
       existing.lastInputAt = now();
       existing.pendingInputs = Math.max(0, (existing.pendingInputs || 0) + 1);
       save();
@@ -123,7 +140,7 @@ export function createRoundTracker({ state, save, now = () => Date.now(), getHos
       ownerPending: !claimRecord && Boolean(requestId),
     };
     state.rounds[sessionId] = round;
-    save();
+    save(Boolean(stale));
     return round;
   }
 
@@ -164,10 +181,11 @@ function interactionId(request) {
   }
 
   function finish(agent, result = 'completed') {
+    if (disposed) return;
     const sessionId = getSessionId(agent);
     const round = sessionId && activeRound(sessionId);
     if (!round || round.status !== 'running') return;
-    if (result === 'completed') result = scheduled.get(sessionId)?.result || result;
+    if (result === 'completed') result = outcomes.get(round.roundId) || result;
     round.sessionTitle = titleOf(agent?.session) || round.sessionTitle;
     round.status = result;
     round.finishedAt = new Date(now()).toISOString();
@@ -177,28 +195,34 @@ function interactionId(request) {
     }
     if (round.ownerClientId && result !== 'aborted') route(round.ownerClientId, buildEvent(round, 'round-finished', { result }));
     else if (round.ownerPending && result !== 'aborted') state.settledWaiting[round.roundId] = { round: { ...round }, result, deadline: now() + 5000 };
-    save();
+    // A throttled final save can otherwise revive the previous owner's Round
+    // on reload. Persist ownership removal, including a waiting late claim.
+    save(true);
   }
 
-  function scheduleFinish(agent, result) {
+  async function finishWhenIdle(agent) {
     const sessionId = getSessionId(agent);
-    if (!sessionId) return;
-    const previous = scheduled.get(sessionId);
-    if (previous && previous.result !== 'completed') result = previous.result;
-    clearTimeout(previous?.timer);
-    const timer = setTimeout(() => {
-      scheduled.delete(sessionId);
-      // The DSH driver reports idle only after its current queue is closed. A short
-      // debounce coalesces the final status event with a post-commit inbox insert.
-      finish(agent, result);
-    }, 250);
-    scheduled.set(sessionId, { timer, result });
+    const round = sessionId && activeRound(sessionId);
+    if (!round) return;
+    try { if (typeof agent.whenIdle === 'function') await agent.whenIdle(); } catch {}
+    if (agent.status !== 'running' && activeRound(round.sessionId)?.roundId === round.roundId) finish(agent);
+  }
+
+  function noteOutcome(agent, result) {
+    const sessionId = getSessionId(agent);
+    const round = sessionId && activeRound(sessionId);
+    if (!round) return;
+    // turn/end closes one driver turn, not its whole queue. Remember the outcome
+    // until agent/status=idle and whenIdle() confirm logical Round convergence.
+    const previous = outcomes.get(round.roundId);
+    if (!previous || previous === 'completed') outcomes.set(round.roundId, result);
   }
 
   function dispose() {
-    for (const { timer } of scheduled.values()) clearTimeout(timer);
-    scheduled.clear();
+    disposed = true;
+    outcomes.clear();
+    seenInteractions.clear();
   }
 
-  return { claim, startFromMessage, attention, scheduleFinish, finish, pruneExpired, dispose };
+  return { claim, startFromMessage, attention, noteOutcome, finish, finishWhenIdle, pruneExpired, dispose };
 }

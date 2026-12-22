@@ -5,7 +5,7 @@ import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 const storage = new Map();
-function start(url, localStorage = { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) }, uiWorkspace = null, native = false) {
+function start(url, localStorage = { getItem: storage.get.bind(storage), setItem: storage.set.bind(storage) }, uiWorkspace = null, native = false, waitForWorkspace = false) {
   const registrations = [];
   const requests = [];
   const disposers = [];
@@ -14,6 +14,7 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
   const events = new EventTarget();
   let render;
   let hook;
+  let attachWorkspace;
   const states = new Map();
   const React = {
     createElement: (type, props, ...children) => ({ type, props, children }),
@@ -41,7 +42,12 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
         },
       },
       effect: (effect) => disposers.push(effect()),
-      inject: uiWorkspace ? (names, callback) => { assert.equal(names.length, 1); assert.equal(names[0], 'uiWorkspace'); callback({ uiWorkspace }); } : undefined,
+      inject: uiWorkspace ? (names, callback) => {
+        assert.equal(names.length, 1);
+        assert.equal(names[0], 'uiWorkspace');
+        attachWorkspace = () => callback({ uiWorkspace });
+        if (!waitForWorkspace) attachWorkspace();
+      } : undefined,
     }) },
     URL, URLSearchParams, AbortSignal, crypto: webcrypto, localStorage, location: new URL(url), __DSH_SHELL__: native,
     fetch: async (path, init) => {
@@ -74,6 +80,10 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
     scope.__DSH_CLIENT_MODE__ = 'client';
     events.dispatchEvent(new Event('dsh-shell-identity'));
     assert.deepEqual(registrations, ['settings.section']);
+  }, openFromNotification(sessionId) {
+    return scope.__DSH_BRIDGE_OPEN_SESSION__?.(sessionId);
+  }, attachWorkspace() {
+    attachWorkspace();
   }, async prompt(path = 'api/session/prompt', content = [{ type: 'text', text: 'test' }]) {
     await scope.fetch(path, { method: 'POST', body: JSON.stringify({ type: 'client-request', method: 'session/prompt', rpcId: 'wire-id', payload: { args: { request: { requestId: 'request', sessionId: 'session', mode: 'queue', content } } } }) });
   }, stop() {
@@ -111,6 +121,9 @@ const nativeTests = tauri.buttons({ mode: 'ws' });
 assert.equal(nativeTests['测试应用内通知'].disabled, false);
 await nativeTests['测试应用内通知'].onClick();
 assert.deepEqual(tauri.requests.at(-1), { path: '/_dsh-bridge/test-notification', body: { clientId: 'tauri-1', channel: 'ws', scene: 'attention' } });
+const externalTests = tauri.buttons({ mode: 'push', provider: 'dingtalk', endpointLabel: 'https://oapi.dingtalk.com/••••' });
+assert.ok(externalTests['测试外部推送']);
+assert.equal(externalTests['测试应用内通知'], undefined);
 tauri.stop();
 for (const origin of [http, 'http://100.98.236.52:3081']) {
   // DSH authentication redirects to / without preserving the original URL parameters.
@@ -149,7 +162,26 @@ assert.deepEqual(opened, ['native-session', 'native-session']);
 deepLink.stop();
 const browserQuery = start(`${http}/?dshOpenSession=must-not-open`);
 assert.equal(opened.length, 2);
+assert.equal(browserQuery.openFromNotification('another-session'), undefined);
 browserQuery.stop();
+const nativeWorkspace = start(`${http}/`, undefined, workspace, true);
+assert.equal(nativeWorkspace.openFromNotification('before-identity'), undefined);
+nativeWorkspace.identify('tauri-1');
+assert.equal(nativeWorkspace.openFromNotification(''), false);
+assert.equal(nativeWorkspace.openFromNotification('from-notification'), true);
+assert.equal(opened.at(-1), 'from-notification');
+selection.notify();
+assert.equal(nativeWorkspace.requests.at(-1).body.activeSessionId, 'from-notification');
+nativeWorkspace.stop();
+assert.equal(nativeWorkspace.openFromNotification('after-dispose'), undefined);
+assert.equal(selection.listeners.size, 0);
+const pendingWorkspace = start(`${http}/?dshOpenSession=old-cold-target`, undefined, workspace, true, true);
+pendingWorkspace.identify('tauri-1');
+assert.equal(pendingWorkspace.openFromNotification('first-tap'), true);
+assert.equal(pendingWorkspace.openFromNotification('second-tap'), true);
+pendingWorkspace.attachWorkspace();
+assert.deepEqual(opened.slice(2), ['from-notification', 'second-tap']);
+pendingWorkspace.stop();
 for (const host of ['http://127.0.0.1:3081', 'http://localhost:3081', 'http://[::1]:3081', `${http}/?dshClientMode=host`]) {
   const local = start(host);
   assert.equal(local.requests.length, 0);
