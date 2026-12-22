@@ -13,6 +13,8 @@ Client 首帧：`hello(protocolVersion, expectedHostId, clientId, clientName, pl
 
 Host 返回：`welcome(...discover, hostTime, clientName)`。
 
+已握手的外壳发送 `testNotification(requestId)`，Host 只向该连接回传 `{ type: 'test-notification', hostId, requestId }`。不依赖会话、不进入重放队列、不走外部推送；外壳收到回包后调用与真实通知相同的系统通知入口。
+
 外壳每 5 秒发送 WS `heartbeat` 保活；DSH 页面另用 HTTP `presence(clientId, foreground, visible, activeSessionId?)` 上报会话，Host 按收到时间使用 15 秒 TTL。心跳状态和最近活动时间只保存在内存中；重启后等客户端重新上报。外壳对页面注入与 WS `hello` 相同的持久 Client ID，配对跳转或刷新后仍使用该 ID，不另登记 Browser。改名时外壳可用已握手的 WS `setClientName(clientName)` 更新本设备。
 
 普通远程浏览器从站点存储读取或生成 `browser-` 加 32 位十六进制字符的 Client ID，使用需要 DSH 认证的 HTTP `POST /_dsh-bridge/presence` 登记和续约。浏览器默认名使用可识别的系统类型和 ID 短码（例如 `Mac 的 Browser aaaaaa`），不读取设备真名，手动名称优先。浏览器不建立通知 WebSocket；选择外部推送才会发送桥接通知。

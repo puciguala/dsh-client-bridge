@@ -86,21 +86,18 @@ window.__ModuleLoader__.load({
 
     function installPromptClaim(config) {
       const original = window.fetch.bind(window);
-      const claim = async (payload) => {
-        if (!payload?.requestId || !payload?.sessionId || !payload?.mode || !config.clientId) return;
-        try {
-          await original(`${PREFIX}/claim`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: payload.sessionId, requestId: payload.requestId, clientId: config.clientId }) });
-        } catch {}
-      };
       window.fetch = async (input, init = {}) => {
-        const url = typeof input === 'string' ? input : input?.url || '';
-        if (!url.includes(PREFIX)) {
-          let text = init.body;
-          if (!text && input instanceof Request) { try { text = await input.clone().text(); } catch {} }
-          if (typeof text === 'string' && text.length < 64 * 1024) {
-            try { await claim(JSON.parse(text)); } catch {}
+        try {
+          const url = new URL(input?.url ?? input, document.baseURI ?? window.location.href);
+          if (url.origin === window.location.origin && url.pathname === '/api/session/prompt' && (init.method ?? input?.method) === 'POST') {
+            // DSH Gateway wraps the session input in the first argument; rpcId belongs to the transport.
+            const frame = JSON.parse(init.body ?? await input.clone().text());
+            const prompt = frame.payload?.args?.[0];
+            if (frame.type === 'client-request' && frame.method === 'session/prompt' && prompt?.requestId && prompt?.sessionId && prompt.content?.length) {
+              await original(`${PREFIX}/claim`, { method: 'POST', signal: AbortSignal.timeout(1500), headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: prompt.sessionId, requestId: prompt.requestId, clientId: config.clientId }) });
+            }
           }
-        }
+        } catch {}
         return original(input, init);
       };
       return () => { window.fetch = original; };

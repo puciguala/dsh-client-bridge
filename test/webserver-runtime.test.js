@@ -56,10 +56,15 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
 
     const sessionId = 'integration-session';
     const requestId = 'integration-request';
-    const pagePresence = await fetch(`${url}/presence`, { method: 'POST', headers, body: JSON.stringify({ clientId, visible: true, foreground: false, activeSessionId: sessionId }) });
+    const presence = (foreground) => fetch(`${url}/presence`, { method: 'POST', headers, body: JSON.stringify({ clientId, visible: true, foreground, activeSessionId: sessionId }) });
+    const pagePresence = await presence(true);
     assert.equal(pagePresence.status, 200);
     const { clients } = await (await fetch(`${url}/state`, { headers })).json();
     assert.deepEqual(clients.map(({ clientId, clientName, presence }) => [clientId, clientName, presence.activeSessionId]), [[clientId, '我的客户端', sessionId]]);
+    const testNotification = next('message');
+    socket.send(JSON.stringify({ type: 'testNotification', requestId: 'probe-1', sessionId }));
+    assert.deepEqual(JSON.parse((await testNotification).data), { type: 'test-notification', hostId, requestId: 'probe-1' });
+    assert.equal((await presence(false)).status, 200);
     const claim = await fetch(`${url}/claim`, { method: 'POST', headers, body: JSON.stringify({ sessionId, requestId, clientId }) });
     assert.equal(claim.status, 200);
     const notification = next('message');

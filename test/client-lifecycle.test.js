@@ -29,7 +29,7 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
       effect: (effect) => disposers.push(effect()),
       inject: uiWorkspace ? (names, callback) => { assert.equal(names.length, 1); assert.equal(names[0], 'uiWorkspace'); callback({ uiWorkspace }); } : undefined,
     }) },
-    URLSearchParams, crypto: webcrypto, localStorage, location: new URL(url), __DSH_SHELL__: native,
+    URL, URLSearchParams, AbortSignal, crypto: webcrypto, localStorage, location: new URL(url), __DSH_SHELL__: native,
     fetch: async (path, init) => { requests.push({ path, body: JSON.parse(init.body) }); },
     document: Object.assign(new EventTarget(), { visibilityState: 'visible', hasFocus: () => false }),
     addEventListener: events.addEventListener.bind(events),
@@ -45,8 +45,8 @@ function start(url, localStorage = { getItem: storage.get.bind(storage), setItem
     scope.__DSH_CLIENT_MODE__ = 'client';
     events.dispatchEvent(new Event('dsh-shell-identity'));
     assert.deepEqual(registrations, ['settings.section']);
-  }, async prompt() {
-    await scope.fetch('/api/prompt', { body: JSON.stringify({ requestId: 'request', sessionId: 'session', mode: 'message' }) });
+  }, async prompt(path = 'api/session/prompt', content = [{ type: 'text', text: 'test' }]) {
+    await scope.fetch(path, { method: 'POST', body: JSON.stringify({ type: 'client-request', method: 'session/prompt', rpcId: 'wire-id', payload: { args: [{ requestId: 'request', sessionId: 'session', mode: 'queue', content }] } }) });
   }, stop() {
     for (const dispose of disposers) dispose();
     const count = requests.length;
@@ -84,8 +84,10 @@ for (const origin of [http, 'http://100.98.236.52:3081']) {
   paired.identify('tauri-1');
   assert.equal(paired.requests.length, 1);
   assert.equal(paired.requests[0].body.clientId, 'tauri-1');
+  await paired.prompt('https://another.example/api/session/prompt');
+  await paired.prompt('api/session/prompt', []);
   await paired.prompt();
-  assert.deepEqual(paired.requests[1], { path: '/_dsh-bridge/claim', body: { sessionId: 'session', requestId: 'request', clientId: 'tauri-1' } });
+  assert.deepEqual(paired.requests.filter(({ path }) => path === '/_dsh-bridge/claim'), [{ path: '/_dsh-bridge/claim', body: { sessionId: 'session', requestId: 'request', clientId: 'tauri-1' } }]);
   paired.stop();
 }
 const opened = [];

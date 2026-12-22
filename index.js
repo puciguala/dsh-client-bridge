@@ -222,7 +222,9 @@ export function apply(ctx, config = {}) {
       if (message.type === 'hello') return onHello(peer, message);
       if (!peer.clientId) return peer.close();
       touchClient(peer.clientId, message.type === 'presence' ? message : null);
-      if (message.type === 'ack') {
+      if (message.type === 'testNotification' && validClientId(message.requestId) && peers.get(peer.clientId) === peer) {
+        peer.send({ type: 'test-notification', hostId: state.hostId, requestId: message.requestId });
+      } else if (message.type === 'ack') {
         acknowledge(peer.clientId, message.eventId);
       } else if (message.type === 'setClientName' && typeof message.clientName === 'string' && message.clientName.trim()) {
         renameClient(state.clients[peer.clientId], message.clientName, peer.clientId);
