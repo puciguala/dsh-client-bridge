@@ -90,9 +90,9 @@ window.__ModuleLoader__.load({
         try {
           const url = new URL(input?.url ?? input, document.baseURI ?? window.location.href);
           if (url.origin === window.location.origin && url.pathname === '/api/session/prompt' && (init.method ?? input?.method) === 'POST') {
-            // DSH Gateway wraps the session input in the first argument; rpcId belongs to the transport.
+            // DSH Gateway encodes named arguments; rpcId belongs to the transport.
             const frame = JSON.parse(init.body ?? await input.clone().text());
-            const prompt = frame.payload?.args?.[0];
+            const prompt = frame.payload?.args?.request;
             if (frame.type === 'client-request' && frame.method === 'session/prompt' && prompt?.requestId && prompt?.sessionId && prompt.content?.length) {
               await original(`${PREFIX}/claim`, { method: 'POST', signal: AbortSignal.timeout(1500), headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sessionId: prompt.sessionId, requestId: prompt.requestId, clientId: config.clientId }) });
             }
@@ -234,7 +234,11 @@ window.__ModuleLoader__.load({
               field(t('endpoint'), input(draft.endpoint || '', change('endpoint'), { type: 'url', placeholder: provider === saved.provider && saved.endpointLabel || 'https://…', autoComplete: 'off' })),
               provider === 'bark' ? field(t('token'), input(draft.token || '', change('token'), { type: 'password', placeholder: provider === saved.provider && saved.hasToken ? t('configured') : undefined, autoComplete: 'new-password' })) : field(t('template'), h('textarea', { rows: 3, value: draft.bodyTemplate ?? saved.bodyTemplate ?? '', onChange: (event) => change('bodyTemplate')(event.target.value) })),
               muted(t('keepCredentials')))),
-            line([button(busy === 'delivery' ? t('saving') : t('saveDelivery'), saveDelivery, !!busy || !Object.keys(draft).length, true), external && button(busy === 'test' ? t('sending') : t('test'), () => action('test', '/test-notification', { clientId: config.clientId }, t('sent')), !!busy || Object.keys(draft).length > 0 || !saved.endpointLabel && !saved.hasToken)]),
+            line([
+              button(busy === 'delivery' ? t('saving') : t('saveDelivery'), saveDelivery, !!busy || !Object.keys(draft).length, true),
+              !config.browser && button(busy === 'test-ws' ? t('sending') : t('testWs'), () => action('test-ws', '/test-notification', { clientId: config.clientId, channel: 'ws' }, t('sentWs')), !!busy),
+              external && button(busy === 'test' ? t('sending') : t('test'), () => action('test', '/test-notification', { clientId: config.clientId }, t('sent')), !!busy || Object.keys(draft).length > 0 || !saved.endpointLabel && !saved.hasToken),
+            ]),
             external && muted(t('testHelp')),
             feedback('delivery'),
           ),
@@ -264,7 +268,7 @@ window.__ModuleLoader__.load({
         httpWarning: 'This page uses unencrypted HTTP. Prefer HTTPS before entering an endpoint or key.',
         off: 'Off', realtime: 'In-app via WebSocket', push: 'External push', fallback: 'External push when disconnected',
         saveName: 'Save name', saving: 'Saving…', nameSaved: 'Name saved.', saveDelivery: 'Save notifications', deliverySaved: 'Notification settings saved.',
-        invalidDelivery: 'Enter a valid HTTP(S) endpoint for Webhook or a key for Bark.', test: 'Send test', sending: 'Sending…', sent: 'Test notification sent.', testHelp: 'Save your changes before sending a test.',
+        invalidDelivery: 'Enter a valid HTTP(S) endpoint for Webhook or a key for Bark.', test: 'Test external push', testWs: 'Test in-app notification', sending: 'Sending…', sent: 'Test push sent.', sentWs: 'Sent to the connected app. Check your system notifications.', testHelp: 'Save your changes before testing external push.',
       },
       zh: {
         title: '桥接管理', host: '主机', browser: '浏览器客户端', tauri: 'Tauri 客户端',
@@ -282,7 +286,7 @@ window.__ModuleLoader__.load({
         httpWarning: '当前使用未加密的 HTTP。建议改用 HTTPS 后再填写服务地址或密钥。',
         off: '关闭桥接通知', realtime: '应用内通知（WebSocket）', push: '外部推送', fallback: '应用断开时使用外部推送',
         saveName: '保存名称', saving: '保存中…', nameSaved: '名称已保存。', saveDelivery: '保存通知设置', deliverySaved: '通知设置已保存。',
-        invalidDelivery: '请填写有效的 HTTP(S) 服务地址（Webhook）或密钥（Bark）。', test: '发送测试通知', sending: '发送中…', sent: '测试通知已发送。', testHelp: '测试通知使用已保存的配置，请先保存更改。',
+        invalidDelivery: '请填写有效的 HTTP(S) 服务地址（Webhook）或密钥（Bark）。', test: '测试外部推送', testWs: '测试应用内通知', sending: '发送中…', sent: '已发送测试推送。', sentWs: '已发送至已连接的客户端，请查看系统通知。', testHelp: '测试外部推送使用已保存的配置，请先保存更改。',
       },
     };
 

@@ -13,7 +13,7 @@ Client 首帧：`hello(protocolVersion, expectedHostId, clientId, clientName, pl
 
 Host 返回：`welcome(...discover, hostTime, clientName)`。
 
-已握手的外壳发送 `testNotification(requestId)`，Host 只向该连接回传 `{ type: 'test-notification', hostId, requestId }`。不依赖会话、不进入重放队列、不走外部推送；外壳收到回包后调用与真实通知相同的系统通知入口。
+客户端「设置 → 桥接管理」发起 `POST /_dsh-bridge/test-notification`，传 `{ clientId, channel: 'ws' }` 时 Host 仅向该设备的已握手连接投递 `needs-attention` 通知（`test: true`，无 `sessionId` 和 `eventId`，不导航、不重放）。未指定 `channel` 时保留原外部推送测试。旧连接管理器的 WS `testNotification(requestId)` 命令仍可用。
 
 外壳每 5 秒发送 WS `heartbeat` 保活；DSH 页面另用 HTTP `presence(clientId, foreground, visible, activeSessionId?)` 上报会话，Host 按收到时间使用 15 秒 TTL。心跳状态和最近活动时间只保存在内存中；重启后等客户端重新上报。外壳对页面注入与 WS `hello` 相同的持久 Client ID，配对跳转或刷新后仍使用该 ID，不另登记 Browser。改名时外壳可用已握手的 WS `setClientName(clientName)` 更新本设备。
 

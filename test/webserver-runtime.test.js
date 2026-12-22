@@ -1,18 +1,22 @@
 // Run against an installed DSH, including an ASAR via ELECTRON_RUN_AS_NODE=1.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { get } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
 import { apply, inject } from '../index.js';
 
 test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, async () => {
   const require = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
   const { Context } = require('@deepseek-ai/cordis');
   const { WebServer } = require('@deepseek-ai/dsh-host-webserver');
+  const { scopeTarget } = require('@deepseek-ai/dsh-scope');
+  const { installConnection } = require('@deepseek-ai/dsh-client-connection/client');
+  const { spec } = require('@deepseek-ai/dsh-api-session-controller/remote').default;
   const tmp = mkdtempSync(join(tmpdir(), 'dsh-bridge-runtime-'));
   const config = { storagePath: join(tmp, 'state.json'), discoveryPort: '0' };
   const ctx = new Context();
@@ -28,6 +32,7 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     const url = `${ctx.get('webServer').getOrigin()}/_dsh-bridge`;
     const headers = { 'x-test-admission': 'yes', 'content-type': 'application/json' };
     const discover = () => fetch(`${url}/discover`, { headers });
+    const post = (path, body, admitted = true) => fetch(`${url}${path}`, { method: 'POST', headers: admitted ? headers : {}, body: JSON.stringify(body) });
     assert.equal((await fetch(`${url}/discover`)).status, 401);
     const { hostId, protocolVersion } = await (await discover()).json();
     const status = await new Promise((resolve, reject) => {
@@ -61,16 +66,43 @@ test('DSH WebServer upgrade, routing, and bridge reload', { timeout: 5000 }, asy
     assert.equal(pagePresence.status, 200);
     const { clients } = await (await fetch(`${url}/state`, { headers })).json();
     assert.deepEqual(clients.map(({ clientId, clientName, presence }) => [clientId, clientName, presence.activeSessionId]), [[clientId, '我的客户端', sessionId]]);
+    const probe = { clientId, channel: 'ws' };
+    assert.equal((await post('/test-notification', probe, false)).status, 401);
+    assert.equal((await post('/test-notification', { ...probe, clientId: 'not-registered' })).status, 404);
+    assert.equal((await post('/clients/offline-client/name', { clientName: 'Offline' })).status, 200);
+    assert.equal((await post('/test-notification', { ...probe, clientId: 'offline-client' })).status, 409);
     const testNotification = next('message');
-    socket.send(JSON.stringify({ type: 'testNotification', requestId: 'probe-1', sessionId }));
-    assert.deepEqual(JSON.parse((await testNotification).data), { type: 'test-notification', hostId, requestId: 'probe-1' });
+    assert.equal((await post('/test-notification', probe)).status, 200);
+    const testEvent = JSON.parse((await testNotification).data);
+    assert.deepEqual([testEvent.type, testEvent.hostId, testEvent.test, testEvent.sessionId, testEvent.eventId], ['needs-attention', hostId, true, undefined, undefined]);
     assert.equal((await presence(false)).status, 200);
-    const claim = await fetch(`${url}/claim`, { method: 'POST', headers, body: JSON.stringify({ sessionId, requestId, clientId }) });
-    assert.equal(claim.status, 200);
-    const notification = next('message');
+
     const agent = { id: sessionId };
-    ctx.emit('agent/inbox/inserted', { agent, message: { source: { kind: 'user', rpcId: requestId } } });
-    ctx.emit('agent/status', { agent, status: 'idle' });
+    const target = scopeTarget(agent, agent);
+    const endpoint = 'session/prompt';
+    const wire = spec.methods[endpoint].parameters[0].name;
+    const page = {
+      URL, URLSearchParams, AbortSignal, document: { visibilityState: 'hidden', addEventListener() {} },
+      location: new URL(`${new URL(url).origin}/?dshClientId=${clientId}&dshClientMode=client`),
+      addEventListener() {}, setInterval() {},
+      __ModuleLoader__: { load: ({ factory }) => factory(() => ({})).apply({ locale: { register() {}, bind() {} }, slots: { inject() {} }, effect: (effect) => effect() }) },
+      async fetch(path, init) {
+        if (path !== `api/${endpoint}`) return fetch(new URL(path, page.location), { ...init, headers });
+        const frame = JSON.parse(init.body);
+        assert.notEqual(frame.rpcId, requestId);
+        const { requestId: admittedId } = frame.payload.args[wire];
+        // The real Session Controller echoes this argument as source.rpcId on admission.
+        ctx.emit(target, 'agent/inbox/inserted', { agent, message: { source: { kind: 'user', rpcId: admittedId } } });
+        ctx.emit(target, 'agent/status', { agent, status: 'idle' });
+        return Response.json({ type: 'server-response', rpcId: frame.rpcId, result: { ok: true, value: { accepted: true } } });
+      },
+    };
+    page.window = page;
+    runInNewContext(readFileSync(new URL('../client.js', import.meta.url), 'utf8'), page);
+    const client = new Context();
+    installConnection(client, { transport: { fetch: (path, init) => page.fetch(path, init) } });
+    const notification = next('message');
+    assert.equal((await client.get('connection').rpc.call('/api', endpoint, { args: { [wire]: { sessionId, requestId, mode: 'queue', content: [{ type: 'text', text: 'integration' }] } } })).ok, true);
     const event = JSON.parse((await notification).data);
     assert.deepEqual([event.type, event.hostId, event.sessionId], ['round-finished', hostId, sessionId]);
 

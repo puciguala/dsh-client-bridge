@@ -314,7 +314,18 @@ export function apply(ctx, config = {}) {
         return json(response, 200, { ok: true, client: publicClient(client) });
       }
       if (suffix === '/test-notification') {
-        const client = ensureClient(state, body.clientId);
+        if (!validClientId(body.clientId)) throw new Error('invalid clientId');
+        const client = state.clients[body.clientId];
+        if (!client) return json(response, 404, { ok: false, error: '当前设备尚未登记' });
+        if (body.channel === 'ws') {
+          // Use the ordinary native notification event, without a session or replay ID.
+          const event = { type: 'needs-attention', hostId: state.hostId, test: true, sessionTitle: 'DSH 测试通知', summary: '已收到 Host 的应用内测试通知。' };
+          if (client.platform === 'browser' || !sendToPeer(client.clientId, event)) {
+            return json(response, 409, { ok: false, error: '应用内通知未连接。请从 DSH Client 重新打开此主机。' });
+          }
+          return json(response, 200, { ok: true, channel: 'ws' });
+        }
+        if (body.channel !== undefined && body.channel !== 'push') throw new Error('invalid notification channel');
         const event = { protocolVersion: PROTOCOL_VERSION, type: 'needs-attention', eventId: `test:${Date.now()}`, hostId: state.hostId, hostName: state.hostName, sessionId: body.sessionId || 'test', roundId: 'test', sessionTitle: 'DSH 测试通知', time: new Date().toISOString() };
         const result = await sendPush(client.delivery, event);
         client.lastDelivery = { ok: true, channel: 'push', provider: result.provider, at: new Date().toISOString() }; save();
