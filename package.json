@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-client-bridge",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "type": "module",
   "description": "Multi-host Client identity, round ownership, discovery and notification routing for DSH.",
