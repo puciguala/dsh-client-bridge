@@ -122,6 +122,7 @@ assert.equal(first.requests.length, 2);
 const browserTests = first.buttons({ mode: 'push', endpointLabel: 'https://example.test' });
 assert.ok(browserTests['测试外部推送']);
 assert.equal(browserTests['测试应用内通知'], undefined);
+assert.equal(first.controls('span').find(({ props }) => props?.className === 'dsh-bridge-badge').children[0], '浏览器客户端');
 first.stop();
 
 const reloaded = start(http);
@@ -129,6 +130,7 @@ assert.equal(reloaded.requests[0].body.clientId, id);
 reloaded.stop();
 const tauri = start(`${http}/?dshClientId=tauri-1&dshClientMode=client`);
 assert.equal(tauri.requests[0].body.clientId, 'tauri-1');
+assert.equal(tauri.controls('span').find(({ props }) => props?.className === 'dsh-bridge-badge').children[0], '客户端');
 const nativeTests = tauri.buttons({ mode: 'ws' });
 assert.equal(nativeTests['测试应用内通知'].disabled, false);
 assert.equal(tauri.controls('textarea').length, 0);

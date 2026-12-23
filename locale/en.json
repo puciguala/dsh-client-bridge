@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "DSH client bridge",
-    "description": "Routes logical-round notifications to named Tauri Clients across multiple DSH Hosts.",
+    "description": "Routes logical-round notifications to named clients across multiple DSH hosts.",
     "detail": "docs/DETAIL.md"
   }
 }
